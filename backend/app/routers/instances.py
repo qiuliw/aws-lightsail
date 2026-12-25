@@ -387,6 +387,44 @@ async def batch_instance_action(
     )
 
 
+class BatchPasswordRequest(BaseModel):
+    targets: list[BatchActionTarget]
+    password: str = ""
+
+
+@router.post("/batch-password")
+async def batch_save_password(
+    body: BatchPasswordRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict:
+    """批量补录/更新实例在面板数据库中加密保存的密码（用于后续批量导出）。"""
+    if not body.targets:
+        raise HTTPException(status_code=400, detail="请至少选择一台实例")
+    pwd = (body.password or "").strip()
+    enc = encrypt_secret(pwd) if pwd else None
+    updated = 0
+    for t in body.targets:
+        _, _, cred = _keys(user, t.credential_id)
+        setting = get_setting(db, user.id, t.region, t.name, cred.id)
+        if setting is None:
+            setting = InstanceSetting(
+                user_id=user.id,
+                credential_id=cred.id,
+                region=t.region,
+                instance_name=t.name,
+                auto_stop_on_limit=bool(user.auto_stop_on_limit_default),
+                password_enc=enc,
+            )
+            db.add(setting)
+        else:
+            setting.password_enc = enc
+            db.add(setting)
+        updated += 1
+    db.commit()
+    return {"updated": updated, "message": f"已为 {updated} 台实例保存密码记录"}
+
+
 class ExportInstancesRequest(BaseModel):
     instances: list[InstanceOut]
     format: str = "zip"  # "zip" | "json"
@@ -930,6 +968,9 @@ async def update_settings(
         setting.auto_stop_on_limit = bool(body.auto_stop_on_limit)
     if "note" in body.model_fields_set:
         setting.note = body.note
+    if "password" in body.model_fields_set:
+        pwd = (body.password or "").strip()
+        setting.password_enc = encrypt_secret(pwd) if pwd else None
     db.add(setting)
     db.commit()
 

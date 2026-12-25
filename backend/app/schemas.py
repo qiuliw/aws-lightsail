@@ -116,6 +116,7 @@ class InstanceSettingsUpdate(BaseModel):
     monthly_limit_gb: float | None = None
     auto_stop_on_limit: bool | None = None
     note: str | None = None
+    password: str | None = None
 
 
 class InstanceTraffic(BaseModel):

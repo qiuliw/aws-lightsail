@@ -88,6 +88,8 @@ export default function InstancesPage() {
   const [exporting, setExporting] = useState(false)
   const [batchActing, setBatchActing] = useState(false)
   const [batchResult, setBatchResult] = useState<BatchActionResponse | null>(null)
+  const [batchPwdModal, setBatchPwdModal] = useState(false)
+  const [batchPwdValue, setBatchPwdValue] = useState('')
   const [acting, setActing] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [limitModal, setLimitModal] = useState<Instance | null>(null)
@@ -378,11 +380,18 @@ export default function InstancesPage() {
                 { key: 'stop', label: '批量关机' },
                 { key: 'reboot', label: '批量重启' },
                 { key: 'change-ip', label: '批量换 IP' },
+                { key: 'set-password', label: '批量补录密码（导出用）' },
                 { type: 'divider' },
                 { key: 'delete', label: '批量删除', danger: true },
               ],
-              onClick: ({ key }) =>
-                runBatchAction(key as 'start' | 'stop' | 'reboot' | 'change-ip' | 'delete'),
+              onClick: ({ key }) => {
+                if (key === 'set-password') {
+                  setBatchPwdValue('')
+                  setBatchPwdModal(true)
+                  return
+                }
+                runBatchAction(key as 'start' | 'stop' | 'reboot' | 'change-ip' | 'delete')
+              },
             }}
           >
             <Button disabled={selectedKeys.length === 0} loading={batchActing}>
@@ -524,6 +533,7 @@ export default function InstancesPage() {
                           monthly_limit_gb: row.monthly_limit_gb,
                           auto_stop_on_limit: !!row.auto_stop_on_limit,
                           note: row.note,
+                          password: row.password || '',
                         })
                       }}
                     >
@@ -586,7 +596,56 @@ export default function InstancesPage() {
           <Form.Item name="note" label="备注">
             <Input.TextArea rows={2} />
           </Form.Item>
+          <Form.Item
+            name="password"
+            label="记录的登录密码（导出用）"
+            extra="仅加密保存在本面板数据库用于批量导出，不会修改服务器实际密码。"
+          >
+            <Input.Password placeholder="可选，留空清除记录" autoComplete="new-password" />
+          </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={`批量补录密码（已选 ${selectedKeys.length} 台）`}
+        open={batchPwdModal}
+        onCancel={() => setBatchPwdModal(false)}
+        confirmLoading={batchActing}
+        onOk={async () => {
+          const rows = selectedInstances()
+          if (!rows.length) return
+          setBatchActing(true)
+          try {
+            const res = await api.post('/instances/batch-password', {
+              password: batchPwdValue,
+              targets: rows.map((r) => ({
+                credential_id: r.credential_id || undefined,
+                region: r.region,
+                name: r.name,
+              })),
+            })
+            message.success(res.data.message || '已保存密码记录')
+            setBatchPwdModal(false)
+            void load()
+          } catch (err) {
+            message.error(getErrorMessage(err, '保存失败'))
+          } finally {
+            setBatchActing(false)
+          }
+        }}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="仅将密码加密写入本面板数据库以便导出（CSV/TXT/JSON/ZIP），不会修改服务器本身密码。"
+        />
+        <Input.Password
+          value={batchPwdValue}
+          onChange={(e) => setBatchPwdValue(e.target.value)}
+          placeholder="输入要记录的登录密码（留空则清除）"
+          autoComplete="new-password"
+        />
       </Modal>
 
       <Modal
