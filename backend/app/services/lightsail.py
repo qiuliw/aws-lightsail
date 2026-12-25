@@ -655,7 +655,9 @@ def build_password_user_data(
         "done\n"
         'echo "root:$PASS" | chpasswd\n'
         "if [ -d /etc/ssh/sshd_config.d ]; then\n"
-        "  cat > /etc/ssh/sshd_config.d/99-custom-password-auth.conf <<'EOF'\n"
+        "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true\n"
+        "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true\n"
+        "  cat > /etc/ssh/sshd_config.d/00-custom-password-auth.conf <<'EOF'\n"
         "PasswordAuthentication yes\n"
         "PermitRootLogin yes\n"
         "KbdInteractiveAuthentication yes\n"
