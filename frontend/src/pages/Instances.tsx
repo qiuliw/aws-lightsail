@@ -52,6 +52,32 @@ const stateColor: Record<string, string> = {
   starting: 'processing',
 }
 
+interface BatchActionResultItem {
+  credential_id?: number | null
+  region: string
+  name: string
+  status: string
+  message: string
+  old_ip?: string | null
+  new_ip?: string | null
+}
+
+interface BatchActionResponse {
+  action: string
+  total: number
+  succeeded: number
+  failed: number
+  items: BatchActionResultItem[]
+}
+
+const batchActionLabels: Record<string, string> = {
+  start: '批量开机',
+  stop: '批量关机',
+  reboot: '批量重启',
+  'change-ip': '批量换 IP',
+  delete: '批量删除',
+}
+
 export default function InstancesPage() {
   const { user } = useAuth()
   const navigate = useNavigate()
@@ -60,10 +86,75 @@ export default function InstancesPage() {
   const [filterCred, setFilterCred] = useState<number | 'all'>('all')
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
+  const [batchActing, setBatchActing] = useState(false)
+  const [batchResult, setBatchResult] = useState<BatchActionResponse | null>(null)
   const [acting, setActing] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [limitModal, setLimitModal] = useState<Instance | null>(null)
   const [limitForm] = Form.useForm()
+
+  const selectedInstances = (): Instance[] => {
+    if (selectedKeys.length === 0) return []
+    const keySet = new Set(selectedKeys.map(String))
+    return data.filter((r) => keySet.has(instanceRowKey(r)))
+  }
+
+  const runBatchAction = (action: 'start' | 'stop' | 'reboot' | 'change-ip' | 'delete') => {
+    const rows = selectedInstances()
+    if (!rows.length) {
+      message.warning('请先勾选要操作的实例')
+      return
+    }
+    const label = batchActionLabels[action] || action
+    const contentMap: Record<string, string> = {
+      start: `确认对选中的 ${rows.length} 台实例执行开机？`,
+      stop: `确认对选中的 ${rows.length} 台实例执行关机？`,
+      reboot: `确认对选中的 ${rows.length} 台实例执行重启？`,
+      'change-ip': `确认对选中的 ${rows.length} 台实例依次更换公网 IP？`,
+      delete: `确认删除选中的 ${rows.length} 台实例并释放关联静态 IP？此操作不可恢复！`,
+    }
+    Modal.confirm({
+      title: label,
+      content: contentMap[action],
+      okText: '确认执行',
+      cancelText: '取消',
+      okButtonProps: action === 'delete' ? { danger: true } : undefined,
+      onOk: async () => {
+        setBatchActing(true)
+        try {
+          const res = await api.post<BatchActionResponse>(
+            '/instances/batch-action',
+            {
+              action,
+              targets: rows.map((r) => ({
+                credential_id: r.credential_id || undefined,
+                region: r.region,
+                name: r.name,
+              })),
+            },
+            { timeout: 600000 },
+          )
+          const r = res.data
+          if (r.failed === 0) {
+            message.success(`${label}完成：成功 ${r.succeeded}/${r.total} 台`)
+          } else {
+            message.warning(`${label}完成：成功 ${r.succeeded} 台，失败 ${r.failed} 台`)
+          }
+          if (action === 'change-ip' || r.failed > 0) {
+            setBatchResult(r)
+          }
+          if (action === 'delete') {
+            setSelectedKeys([])
+          }
+          setTimeout(() => void load(), 1500)
+        } catch (err) {
+          message.error(getErrorMessage(err, `${label}失败`))
+        } finally {
+          setBatchActing(false)
+        }
+      },
+    })
+  }
 
   const targetInstances = (): Instance[] => {
     if (selectedKeys.length === 0) return data
@@ -283,6 +374,24 @@ export default function InstancesPage() {
           <Dropdown
             menu={{
               items: [
+                { key: 'start', label: '批量开机' },
+                { key: 'stop', label: '批量关机' },
+                { key: 'reboot', label: '批量重启' },
+                { key: 'change-ip', label: '批量换 IP' },
+                { type: 'divider' },
+                { key: 'delete', label: '批量删除', danger: true },
+              ],
+              onClick: ({ key }) =>
+                runBatchAction(key as 'start' | 'stop' | 'reboot' | 'change-ip' | 'delete'),
+            }}
+          >
+            <Button disabled={selectedKeys.length === 0} loading={batchActing}>
+              {selectedKeys.length > 0 ? `批量操作 (${selectedKeys.length})` : '批量操作'}
+            </Button>
+          </Dropdown>
+          <Dropdown
+            menu={{
+              items: [
                 { key: 'zip', label: '导出完整包 ZIP（含密码 + .pem 私钥）' },
                 { key: 'json', label: '导出 JSON（含密码 + 私钥文本）' },
                 { key: 'csv', label: '导出 CSV（含用户名/密码/密钥名）' },
@@ -478,6 +587,48 @@ export default function InstancesPage() {
             <Input.TextArea rows={2} />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={
+          batchResult
+            ? `${batchActionLabels[batchResult.action] || '批量操作'}结果（成功 ${batchResult.succeeded} / 共 ${batchResult.total}）`
+            : '批量操作结果'
+        }
+        open={Boolean(batchResult)}
+        onCancel={() => setBatchResult(null)}
+        width={760}
+        footer={[
+          <Button key="close" type="primary" onClick={() => setBatchResult(null)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        <Table
+          rowKey={(r) => `${r.credential_id}/${r.region}/${r.name}`}
+          size="small"
+          pagination={false}
+          scroll={{ y: 360 }}
+          dataSource={batchResult?.items || []}
+          columns={[
+            { title: '名称', dataIndex: 'name', width: 150 },
+            { title: '地区', dataIndex: 'region', width: 130 },
+            ...(batchResult?.action === 'change-ip'
+              ? [
+                  { title: '旧 IP', dataIndex: 'old_ip', width: 130, render: (v: string) => v || '-' },
+                  { title: '新 IP', dataIndex: 'new_ip', width: 130, render: (v: string) => v || '-' },
+                ]
+              : []),
+            {
+              title: '状态',
+              dataIndex: 'status',
+              width: 80,
+              render: (v: string) =>
+                v === 'success' ? <Tag color="green">成功</Tag> : <Tag color="red">失败</Tag>,
+            },
+            { title: '说明', dataIndex: 'message' },
+          ]}
+        />
       </Modal>
     </Space>
   )

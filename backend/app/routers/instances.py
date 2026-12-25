@@ -199,6 +199,194 @@ async def list_instances(
     return instances
 
 
+class BatchActionTarget(BaseModel):
+    credential_id: int | None = None
+    region: str
+    name: str
+
+
+class BatchActionRequest(BaseModel):
+    action: str  # "start" | "stop" | "reboot" | "change-ip" | "delete"
+    targets: list[BatchActionTarget]
+
+
+class BatchActionResultItem(BaseModel):
+    credential_id: int | None = None
+    region: str
+    name: str
+    status: str  # "success" | "error"
+    message: str
+    old_ip: str | None = None
+    new_ip: str | None = None
+
+
+class BatchActionResponse(BaseModel):
+    action: str
+    total: int
+    succeeded: int
+    failed: int
+    items: list[BatchActionResultItem]
+
+
+@router.post("/batch-action", response_model=BatchActionResponse)
+async def batch_instance_action(
+    body: BatchActionRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BatchActionResponse:
+    valid_actions = {"start", "stop", "reboot", "change-ip", "delete"}
+    if body.action not in valid_actions:
+        raise HTTPException(status_code=400, detail=f"不支持的批量操作: {body.action}")
+    if not body.targets:
+        raise HTTPException(status_code=400, detail="请至少选择一台实例")
+
+    sem = asyncio.Semaphore(5)
+    # 换 IP 时按 (cred_id, region) 串行，避免满 5/5 静态 IP 配额时并发争抢
+    region_locks: dict[tuple[int, str], asyncio.Lock] = {}
+
+    def _region_lock(cred_id: int, region: str) -> asyncio.Lock:
+        key = (cred_id, region)
+        if key not in region_locks:
+            region_locks[key] = asyncio.Lock()
+        return region_locks[key]
+
+    async def run_one(t: BatchActionTarget) -> tuple[BatchActionResultItem, int | None]:
+        try:
+            ak, sk, cred = _keys(user, t.credential_id)
+        except HTTPException as exc:
+            return (
+                BatchActionResultItem(
+                    credential_id=t.credential_id,
+                    region=t.region,
+                    name=t.name,
+                    status="error",
+                    message=str(exc.detail),
+                ),
+                None,
+            )
+
+        lock = _lock_for(user.id, cred.id, t.region, t.name)
+        if not lock.acquire(blocking=False):
+            return (
+                BatchActionResultItem(
+                    credential_id=cred.id,
+                    region=t.region,
+                    name=t.name,
+                    status="error",
+                    message="该实例正在执行其他操作，请稍后",
+                ),
+                cred.id,
+            )
+
+        try:
+            if body.action == "change-ip":
+                async with _region_lock(cred.id, t.region):
+                    res = await asyncio.to_thread(ls.change_static_ip, ak, sk, t.region, t.name)
+                return (
+                    BatchActionResultItem(
+                        credential_id=cred.id,
+                        region=t.region,
+                        name=t.name,
+                        status="success",
+                        message=res.get("message") or "已换 IP",
+                        old_ip=res.get("old_ip"),
+                        new_ip=res.get("new_ip"),
+                    ),
+                    cred.id,
+                )
+
+            async with sem:
+                if body.action == "start":
+                    await asyncio.to_thread(ls.start_instance, ak, sk, t.region, t.name)
+                    msg = "开机请求已提交"
+                elif body.action == "stop":
+                    await asyncio.to_thread(ls.stop_instance, ak, sk, t.region, t.name)
+                    msg = "关机请求已提交"
+                elif body.action == "reboot":
+                    await asyncio.to_thread(ls.reboot_instance, ak, sk, t.region, t.name)
+                    msg = "重启请求已提交"
+                else:
+                    res = await asyncio.to_thread(
+                        ls.delete_instance_and_static_ips, ak, sk, t.region, t.name
+                    )
+                    msg = res.get("message") or "已删除"
+            return (
+                BatchActionResultItem(
+                    credential_id=cred.id,
+                    region=t.region,
+                    name=t.name,
+                    status="success",
+                    message=msg,
+                ),
+                cred.id,
+            )
+        except ls.LightsailError as exc:
+            return (
+                BatchActionResultItem(
+                    credential_id=cred.id,
+                    region=t.region,
+                    name=t.name,
+                    status="error",
+                    message=exc.message,
+                ),
+                cred.id,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return (
+                BatchActionResultItem(
+                    credential_id=cred.id,
+                    region=t.region,
+                    name=t.name,
+                    status="error",
+                    message=str(exc),
+                ),
+                cred.id,
+            )
+        finally:
+            lock.release()
+
+    pairs = await asyncio.gather(*[run_one(t) for t in body.targets])
+    items: list[BatchActionResultItem] = []
+    succeeded = 0
+    failed = 0
+    for item, cred_id in pairs:
+        items.append(item)
+        if item.status == "success":
+            succeeded += 1
+            if body.action == "delete" and cred_id is not None:
+                setting = get_setting(db, user.id, item.region, item.name, cred_id)
+                if setting:
+                    db.delete(setting)
+            _log(
+                db,
+                user.id,
+                f"batch_{body.action}",
+                item.region,
+                item.name,
+                "success",
+                item.message,
+            )
+        else:
+            failed += 1
+            _log(
+                db,
+                user.id,
+                f"batch_{body.action}",
+                item.region,
+                item.name,
+                "error",
+                item.message,
+            )
+    db.commit()
+    return BatchActionResponse(
+        action=body.action,
+        total=len(items),
+        succeeded=succeeded,
+        failed=failed,
+        items=items,
+    )
+
+
 class ExportInstancesRequest(BaseModel):
     instances: list[InstanceOut]
     format: str = "zip"  # "zip" | "json"
