@@ -222,7 +222,13 @@ export default function CreateInstancePage() {
         <Form
           form={form}
           layout="vertical"
-          initialValues={{ allocate_static_ip: true, open_all_ports: true, count: 1, start_index: 1 }}
+          initialValues={{
+            allocate_static_ip: true,
+            open_all_ports: true,
+            enable_ssh_password_auth: true,
+            count: 1,
+            start_index: 1,
+          }}
           onFinish={async (values) => {
             setSubmitting(true)
             try {
@@ -459,6 +465,17 @@ export default function CreateInstancePage() {
           >
             <Input.Password placeholder="再次输入自定义密码" autoComplete="new-password" />
           </Form.Item>
+          {!(selectedPlatform && selectedPlatform.toUpperCase().includes('WIN')) && (
+            <Form.Item
+              name="enable_ssh_password_auth"
+              label="开启 SSH 密码登录（含 root）"
+              valuePropName="checked"
+              extra="默认开启。首次启动时写入 /etc/ssh/sshd_config.d/00-custom-password-auth.conf 并重启 sshd；关闭则保持仅 SSH 密钥登录。"
+            >
+              <Switch />
+            </Form.Item>
+          )}
+
           <Form.Item
             name="open_all_ports"
             label="开放全部防火墙端口"

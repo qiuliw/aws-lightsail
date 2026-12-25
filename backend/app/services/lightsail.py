@@ -711,14 +711,18 @@ def _validate_instance_password(password: str, *, windows: bool) -> None:
 
 
 def build_password_user_data(
-    password: str,
+    password: str | None,
     platform: str | None = None,
     blueprint_id: str | None = None,
+    enable_ssh_password_auth: bool = True,
 ) -> str:
-    """生成创建实例时注入的 userData，用于设置自定义登录密码。"""
+    """生成创建实例时注入的 userData，用于设置自定义登录密码及可选开启 SSH 密码登录。"""
     windows = _is_windows_platform(platform, blueprint_id)
-    _validate_instance_password(password, windows=windows)
+    if password:
+        _validate_instance_password(password, windows=windows)
     if windows:
+        if not password:
+            return ""
         # Lightsail Windows userData 为 PowerShell；单引号字符串内把 ' 变成 ''
         escaped = password.replace("'", "''")
         return (
@@ -729,38 +733,44 @@ def build_password_user_data(
             "} catch {}\n"
         )
 
-    # Linux：base64 传参，避免 shell 转义问题；为常见默认用户与 root 设置密码并开启 SSH 密码登录
-    b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
-    return (
-        "#!/bin/bash\n"
-        "set +e\n"
-        f"PASS=$(printf '%s' '{b64}' | base64 -d 2>/dev/null || echo '{b64}' | base64 -d)\n"
-        'if [ -z "$PASS" ]; then\n'
-        "  exit 0\n"
-        "fi\n"
-        "for u in ubuntu admin debian ec2-user bitnami centos rocky almalinux fedora; do\n"
-        '  if id "$u" >/dev/null 2>&1; then\n'
-        '    echo "$u:$PASS" | chpasswd\n'
-        "  fi\n"
-        "done\n"
-        'echo "root:$PASS" | chpasswd\n'
-        "if [ -d /etc/ssh/sshd_config.d ]; then\n"
-        "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true\n"
-        "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true\n"
-        "  cat > /etc/ssh/sshd_config.d/00-custom-password-auth.conf <<'EOF'\n"
-        "PasswordAuthentication yes\n"
-        "PermitRootLogin yes\n"
-        "KbdInteractiveAuthentication yes\n"
-        "EOF\n"
-        "fi\n"
-        "if [ -f /etc/ssh/sshd_config ]; then\n"
-        "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config\n"
-        "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config\n"
-        "  sed -i 's/^#\\?ChallengeResponseAuthentication.*/ChallengeResponseAuthentication yes/' /etc/ssh/sshd_config\n"
-        "  sed -i 's/^#\\?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config\n"
-        "fi\n"
-        "systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || true\n"
-    )
+    lines = ["#!/bin/bash", "set +e"]
+    if password:
+        b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
+        lines.extend(
+            [
+                f"PASS=$(printf '%s' '{b64}' | base64 -d 2>/dev/null || echo '{b64}' | base64 -d)",
+                'if [ -n "$PASS" ]; then',
+                "  for u in ubuntu admin debian ec2-user bitnami centos rocky almalinux fedora; do",
+                '    if id "$u" >/dev/null 2>&1; then',
+                '      echo "$u:$PASS" | chpasswd',
+                "    fi",
+                "  done",
+                '  echo "root:$PASS" | chpasswd',
+                "fi",
+            ]
+        )
+    if enable_ssh_password_auth:
+        lines.extend(
+            [
+                "if [ -d /etc/ssh/sshd_config.d ]; then",
+                "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true",
+                "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true",
+                "  cat > /etc/ssh/sshd_config.d/00-custom-password-auth.conf <<'EOF'",
+                "PasswordAuthentication yes",
+                "PermitRootLogin yes",
+                "KbdInteractiveAuthentication yes",
+                "EOF",
+                "fi",
+                "if [ -f /etc/ssh/sshd_config ]; then",
+                "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config",
+                "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",
+                "  sed -i 's/^#\\?ChallengeResponseAuthentication.*/ChallengeResponseAuthentication yes/' /etc/ssh/sshd_config",
+                "  sed -i 's/^#\\?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config",
+                "fi",
+                "systemctl restart sshd 2>/dev/null || systemctl restart ssh 2>/dev/null || service ssh restart 2>/dev/null || service sshd restart 2>/dev/null || true",
+            ]
+        )
+    return "\n".join(lines) + "\n"
 
 
 def open_all_instance_ports(client, instance_name: str) -> None:
@@ -841,6 +851,7 @@ def create_instance(
     password: str | None = None,
     platform: str | None = None,
     open_all_ports: bool = True,
+    enable_ssh_password_auth: bool = True,
 ) -> dict[str, Any]:
     try:
         client = make_client(access_key_id, secret_access_key, region)
@@ -857,10 +868,15 @@ def create_instance(
             "blueprintId": blueprint_id,
             "bundleId": bundle_id,
         }
-        if password:
-            create_kwargs["userData"] = build_password_user_data(
-                password, platform=platform, blueprint_id=blueprint_id
+        if password or (enable_ssh_password_auth and not _is_windows_platform(platform, blueprint_id)):
+            ud = build_password_user_data(
+                password,
+                platform=platform,
+                blueprint_id=blueprint_id,
+                enable_ssh_password_auth=enable_ssh_password_auth,
             )
+            if ud:
+                create_kwargs["userData"] = ud
 
         _call_with_throttle_retry(client.create_instances, **create_kwargs)
 

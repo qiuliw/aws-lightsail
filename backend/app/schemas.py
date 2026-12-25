@@ -110,6 +110,8 @@ class InstanceCreate(BaseModel):
     platform: str | None = None
     # 创建后开放全部防火墙端口（0-65535 / all / 任意 IPv4+IPv6）
     open_all_ports: bool = True
+    # Linux 实例是否显式开启 SSH 密码登录（含 root）
+    enable_ssh_password_auth: bool = True
 
 
 class InstanceSettingsUpdate(BaseModel):

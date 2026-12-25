@@ -778,6 +778,7 @@ async def create_instance(
             body.password,
             body.platform,
             body.open_all_ports,
+            body.enable_ssh_password_auth,
         )
         # 写入默认设置（含用户级 auto_stop 默认与加密后的自定义密码）
         setting = get_setting(db, user.id, body.region, body.instance_name, cred.id)
