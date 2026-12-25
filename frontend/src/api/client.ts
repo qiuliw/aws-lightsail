@@ -132,4 +132,13 @@ export interface TrafficSummary {
   note: string
 }
 
+export interface RegionItem {
+  name: string
+  display_name: string
+  continent_code?: string | null
+  opt_in_status?: string
+  is_enabled?: boolean
+  can_toggle?: boolean
+}
+
 export default api

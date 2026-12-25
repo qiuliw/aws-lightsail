@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import re
+import threading
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -40,6 +41,117 @@ def make_service_quotas_client(
         aws_access_key_id=access_key_id,
         aws_secret_access_key=secret_access_key,
     )
+
+
+def make_account_client(access_key_id: str, secret_access_key: str):
+    return boto3.client(
+        "account",
+        region_name="us-east-1",
+        aws_access_key_id=access_key_id,
+        aws_secret_access_key=secret_access_key,
+    )
+
+
+def make_ec2_client(access_key_id: str, secret_access_key: str):
+    return boto3.client(
+        "ec2",
+        region_name="us-east-1",
+        aws_access_key_id=access_key_id,
+        aws_secret_access_key=secret_access_key,
+    )
+
+
+_REGION_STATUS_CACHE: dict[str, tuple[float, dict[str, str]]] = {}
+_REGION_STATUS_LOCK = threading.Lock()
+_REGION_STATUS_TTL = 120.0
+
+_IGNORABLE_SCAN_ERROR_CODES = {
+    "UnrecognizedClientException",
+    "RegionSetupInProgressException",
+    "OptInRequired",
+}
+
+
+def is_ignorable_region_scan_error(exc: LightsailError) -> bool:
+    return (exc.code or "") in _IGNORABLE_SCAN_ERROR_CODES
+
+
+def invalidate_region_status_cache(access_key_id: str) -> None:
+    with _REGION_STATUS_LOCK:
+        _REGION_STATUS_CACHE.pop(access_key_id, None)
+
+
+def get_account_region_statuses(
+    access_key_id: str,
+    secret_access_key: str,
+    force_refresh: bool = False,
+) -> dict[str, str]:
+    """查询 AWS 账号各区域启用状态，返回 {region_name: ENABLED_BY_DEFAULT|ENABLED|ENABLING|DISABLING|DISABLED}。"""
+    now = time.monotonic()
+    if not force_refresh:
+        with _REGION_STATUS_LOCK:
+            cached = _REGION_STATUS_CACHE.get(access_key_id)
+            if cached and (now - cached[0]) < _REGION_STATUS_TTL:
+                return dict(cached[1])
+
+    statuses: dict[str, str] = {}
+    try:
+        acc = make_account_client(access_key_id, secret_access_key)
+        next_token = None
+        while True:
+            kwargs: dict[str, Any] = {"MaxResults": 50}
+            if next_token:
+                kwargs["NextToken"] = next_token
+            resp = acc.list_regions(**kwargs)
+            for item in resp.get("Regions", []) or []:
+                rname = item.get("RegionName")
+                rstatus = item.get("RegionOptStatus")
+                if rname and rstatus:
+                    statuses[rname] = rstatus
+            next_token = resp.get("NextToken")
+            if not next_token:
+                break
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("account.list_regions 失败，降级尝试 ec2.describe_regions: %s", exc)
+        try:
+            ec2 = make_ec2_client(access_key_id, secret_access_key)
+            resp = ec2.describe_regions(AllRegions=True)
+            mapping = {
+                "opt-in-not-required": "ENABLED_BY_DEFAULT",
+                "opted-in": "ENABLED",
+                "not-opted-in": "DISABLED",
+            }
+            for item in resp.get("Regions", []) or []:
+                rname = item.get("RegionName")
+                raw_status = item.get("OptInStatus")
+                if rname and raw_status:
+                    statuses[rname] = mapping.get(raw_status, raw_status)
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("ec2.describe_regions 也失败，跳过区域启用状态过滤: %s", exc2)
+            return {}
+
+    if statuses:
+        with _REGION_STATUS_LOCK:
+            _REGION_STATUS_CACHE[access_key_id] = (now, dict(statuses))
+    return statuses
+
+
+def enable_region(access_key_id: str, secret_access_key: str, region: str) -> None:
+    try:
+        acc = make_account_client(access_key_id, secret_access_key)
+        acc.enable_region(RegionName=region)
+        invalidate_region_status_cache(access_key_id)
+    except Exception as exc:  # noqa: BLE001
+        _raise_from_aws(exc)
+
+
+def disable_region(access_key_id: str, secret_access_key: str, region: str) -> None:
+    try:
+        acc = make_account_client(access_key_id, secret_access_key)
+        acc.disable_region(RegionName=region)
+        invalidate_region_status_cache(access_key_id)
+    except Exception as exc:  # noqa: BLE001
+        _raise_from_aws(exc)
 
 
 # Lightsail Service Quotas（按 Region 生效；Instances 配额单位是 vCPU）
@@ -232,19 +344,35 @@ def validate_credentials(access_key_id: str, secret_access_key: str) -> None:
         _raise_from_aws(exc)
 
 
-def get_regions(access_key_id: str, secret_access_key: str) -> list[dict[str, Any]]:
+def get_regions(
+    access_key_id: str,
+    secret_access_key: str,
+    only_enabled: bool = True,
+    force_refresh: bool = False,
+) -> list[dict[str, Any]]:
     try:
         client = make_client(access_key_id, secret_access_key, "us-east-1")
         resp = client.get_regions(includeAvailabilityZones=True)
+        opt_statuses = get_account_region_statuses(
+            access_key_id, secret_access_key, force_refresh=force_refresh
+        )
         regions = []
         for r in resp.get("regions", []):
-            if not r.get("name"):
+            rname = r.get("name")
+            if not rname:
+                continue
+            opt_status = opt_statuses.get(rname, "UNKNOWN") if opt_statuses else "UNKNOWN"
+            is_enabled = opt_status in {"ENABLED_BY_DEFAULT", "ENABLED", "UNKNOWN"}
+            if only_enabled and not is_enabled:
                 continue
             regions.append(
                 {
-                    "name": r["name"],
-                    "display_name": r.get("displayName") or r["name"],
+                    "name": rname,
+                    "display_name": r.get("displayName") or rname,
                     "continent_code": r.get("continentCode"),
+                    "opt_in_status": opt_status,
+                    "is_enabled": is_enabled,
+                    "can_toggle": opt_status not in {"ENABLED_BY_DEFAULT", "UNKNOWN"},
                     "availability_zones": [
                         az.get("zoneName")
                         for az in r.get("availabilityZones", [])

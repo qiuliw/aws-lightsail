@@ -4,6 +4,7 @@ import {
   Card,
   Form,
   Input,
+  Modal,
   Popconfirm,
   Space,
   Switch,
@@ -14,7 +15,7 @@ import {
   message,
 } from 'antd'
 import { useEffect, useState } from 'react'
-import api, { CredentialItem, CredentialOut, getErrorMessage } from '../api/client'
+import api, { CredentialItem, CredentialOut, RegionItem, getErrorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
 import dayjs from 'dayjs'
 
@@ -29,13 +30,73 @@ function tierColor(tier?: string | null): string {
   return 'orange'
 }
 
+function regionStatusMeta(status?: string): { color: string; text: string } {
+  switch (status) {
+    case 'ENABLED_BY_DEFAULT':
+      return { color: 'blue', text: '默认启用' }
+    case 'ENABLED':
+      return { color: 'green', text: '已启用' }
+    case 'ENABLING':
+      return { color: 'processing', text: '启用中' }
+    case 'DISABLING':
+      return { color: 'warning', text: '停用中' }
+    case 'DISABLED':
+      return { color: 'default', text: '未启用' }
+    default:
+      return { color: 'default', text: status || '未知' }
+  }
+}
+
 export default function CredentialsPage() {
   const { refreshMe } = useAuth()
   const [items, setItems] = useState<CredentialItem[]>([])
   const [loading, setLoading] = useState(true)
   const [saving, setSaving] = useState(false)
   const [quotaLoadingId, setQuotaLoadingId] = useState<number | null>(null)
+  const [regionModalCred, setRegionModalCred] = useState<CredentialItem | null>(null)
+  const [regionItems, setRegionItems] = useState<RegionItem[]>([])
+  const [regionLoading, setRegionLoading] = useState(false)
+  const [togglingRegion, setTogglingRegion] = useState<string | null>(null)
   const [form] = Form.useForm()
+
+  const loadRegions = async (credId: number, refresh = true) => {
+    setRegionLoading(true)
+    try {
+      const res = await api.get<RegionItem[]>('/catalog/regions', {
+        params: { credential_id: credId, include_disabled: true, refresh },
+      })
+      setRegionItems(res.data || [])
+    } catch (err) {
+      message.error(getErrorMessage(err))
+    } finally {
+      setRegionLoading(false)
+    }
+  }
+
+  const openRegionModal = (cred: CredentialItem) => {
+    setRegionModalCred(cred)
+    setRegionItems([])
+    void loadRegions(cred.id, true)
+  }
+
+  const toggleRegion = async (region: string, enable: boolean) => {
+    if (!regionModalCred) return
+    setTogglingRegion(region)
+    try {
+      const action = enable ? 'enable' : 'disable'
+      const res = await api.post<{ message: string }>(
+        `/catalog/regions/${encodeURIComponent(region)}/${action}`,
+        null,
+        { params: { credential_id: regionModalCred.id } },
+      )
+      message.success(res.data.message || (enable ? `已提交启用 ${region}` : `已提交停用 ${region}`))
+      await loadRegions(regionModalCred.id, true)
+    } catch (err) {
+      message.error(getErrorMessage(err))
+    } finally {
+      setTogglingRegion(null)
+    }
+  }
 
   const load = async () => {
     setLoading(true)
@@ -197,6 +258,9 @@ export default function CredentialsPage() {
                   >
                     检测配额
                   </Button>
+                  <Button size="small" onClick={() => openRegionModal(row)}>
+                    区域管理
+                  </Button>
                   <Popconfirm
                     title="确认删除该凭证？"
                     description="相关本地限额设置与流量记录会一并删除。"
@@ -275,6 +339,91 @@ export default function CredentialsPage() {
           </Button>
         </Form>
       </Card>
+
+      <Modal
+        title={`AWS 区域管理 — ${regionModalCred?.account_label || (regionModalCred ? `凭证 #${regionModalCred.id}` : '')}`}
+        open={Boolean(regionModalCred)}
+        onCancel={() => setRegionModalCred(null)}
+        width={720}
+        footer={[
+          <Button
+            key="refresh"
+            loading={regionLoading}
+            onClick={() => regionModalCred && void loadRegions(regionModalCred.id, true)}
+          >
+            刷新状态
+          </Button>,
+          <Button key="close" type="primary" onClick={() => setRegionModalCred(null)}>
+            关闭
+          </Button>,
+        ]}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="实例扫描与开机列表默认仅包含「默认启用」和「已启用」的 Lightsail 区域；未启用的 Opt-in 区域可在此手动启用或停用（AWS 后台生效通常需几分钟）。"
+        />
+        <Table
+          rowKey="name"
+          size="small"
+          loading={regionLoading}
+          dataSource={regionItems}
+          pagination={false}
+          scroll={{ y: 420 }}
+          columns={[
+            { title: '区域代码', dataIndex: 'name', width: 160 },
+            { title: '名称', dataIndex: 'display_name' },
+            {
+              title: '启用状态',
+              dataIndex: 'opt_in_status',
+              width: 120,
+              render: (v) => {
+                const meta = regionStatusMeta(v)
+                return <Tag color={meta.color}>{meta.text}</Tag>
+              },
+            },
+            {
+              title: '操作',
+              width: 120,
+              render: (_, row) => {
+                if (row.opt_in_status === 'ENABLED_BY_DEFAULT') {
+                  return <Typography.Text type="secondary">默认区域</Typography.Text>
+                }
+                if (row.opt_in_status === 'ENABLING' || row.opt_in_status === 'DISABLING') {
+                  return <Typography.Text type="secondary">处理中...</Typography.Text>
+                }
+                if (row.opt_in_status === 'DISABLED') {
+                  return (
+                    <Button
+                      size="small"
+                      type="primary"
+                      loading={togglingRegion === row.name}
+                      onClick={() => void toggleRegion(row.name, true)}
+                    >
+                      启用
+                    </Button>
+                  )
+                }
+                if (row.opt_in_status === 'ENABLED') {
+                  return (
+                    <Popconfirm
+                      title={`确认停用区域 ${row.name}？`}
+                      description="请确保该区域已无运行中的 AWS 资源。"
+                      onConfirm={() => void toggleRegion(row.name, false)}
+                    >
+                      <Button size="small" danger loading={togglingRegion === row.name}>
+                        停用
+                      </Button>
+                    </Popconfirm>
+                  )
+                }
+                return <Typography.Text type="secondary">-</Typography.Text>
+              },
+            },
+          ]}
+        />
+      </Modal>
     </Space>
   )
 }

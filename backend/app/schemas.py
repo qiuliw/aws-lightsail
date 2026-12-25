@@ -209,6 +209,9 @@ class RegionOut(BaseModel):
     name: str
     display_name: str
     continent_code: str | None = None
+    opt_in_status: str = "ENABLED_BY_DEFAULT"
+    is_enabled: bool = True
+    can_toggle: bool = False
 
 
 class BundleOut(BaseModel):

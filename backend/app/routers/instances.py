@@ -150,6 +150,8 @@ async def list_instances(
                     )
                     return region_name, items
                 except ls.LightsailError as exc:
+                    if ls.is_ignorable_region_scan_error(exc):
+                        return region_name, []
                     return region_name, exc.message
 
         results = await asyncio.gather(*[fetch_region(r["name"]) for r in regions])
