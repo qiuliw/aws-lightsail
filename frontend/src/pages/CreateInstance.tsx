@@ -523,14 +523,16 @@ export default function CreateInstancePage() {
             key="csv"
             onClick={() => {
               if (!batchResult) return
-              const header = ['名称', '地区', '状态', '公网IP', '静态IP名称', '自定义密码', '结果说明']
+              const header = ['名称', '地区', '公网IP', 'SSH端口', 'SSH用户', 'SSH密码', '状态', '静态IP名称', '结果说明']
               const rows = batchResult.items.map((x) => [
                 x.name,
                 x.region,
-                x.status,
                 x.public_ip || '',
-                x.static_ip_name || '',
+                22,
+                selectedPlatform && selectedPlatform.toUpperCase().includes('WIN') ? 'Administrator' : 'root',
                 x.status === 'success' ? batchResult.password || '' : '',
+                x.status,
+                x.static_ip_name || '',
                 x.message,
               ])
               const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(csvEscape).join(',')).join('\r\n')
