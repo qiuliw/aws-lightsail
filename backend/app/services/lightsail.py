@@ -876,12 +876,32 @@ def reboot_instance(access_key_id: str, secret_access_key: str, region: str, nam
         _raise_from_aws(exc)
 
 
+def _wait_instance_state(client, name: str, target_states: set[str], timeout: int = 120) -> str:
+    deadline = time.time() + timeout
+    last_state = ""
+    while time.time() < deadline:
+        try:
+            inst = client.get_instance(instanceName=name).get("instance") or {}
+            last_state = ((inst.get("state") or {}).get("name") or "").lower()
+            if last_state in target_states:
+                return last_state
+        except ClientError:
+            pass
+        time.sleep(3)
+    return last_state
+
+
 def change_static_ip(
     access_key_id: str, secret_access_key: str, region: str, name: str
 ) -> dict[str, Any]:
-    """分配新静态 IP → detach 旧 → attach 新 → release 旧。"""
+    """
+    更换实例公网 IP：
+    - 已有静态 IP：先 detach 并 release 旧静态 IP（释放配额），再 allocate 并 attach 新静态 IP。
+    - 无静态 IP：尝试分配静态 IP；若区域静态 IP 配额已满，自动降级为关机再开机换默认公网 IP。
+    """
     client = make_client(access_key_id, secret_access_key, region)
     new_sip_name: str | None = None
+    allocated = False
     try:
         inst = client.get_instance(instanceName=name).get("instance") or {}
         state = ((inst.get("state") or {}).get("name") or "").lower()
@@ -896,19 +916,42 @@ def change_static_ip(
         )
         old_sip_name = old_sip.get("name") if old_sip else None
 
-        new_sip_name = f"{name}-sip-{int(time.time())}"
-        client.allocate_static_ip(staticIpName=new_sip_name)
-
         if old_sip_name:
+            # 先解绑并释放旧静态 IP，避免 5/5 满配额时无法申请新静态 IP
             client.detach_static_ip(staticIpName=old_sip_name)
+            client.release_static_ip(staticIpName=old_sip_name)
+
+        new_sip_name = f"{name}-sip-{int(time.time())}"
+        try:
+            client.allocate_static_ip(staticIpName=new_sip_name)
+            allocated = True
+        except ClientError as exc:
+            err_msg = str(exc.response.get("Error", {}).get("Message", ""))
+            err_code = str(exc.response.get("Error", {}).get("Code", ""))
+            if not old_sip_name and (
+                "maximum number of static IPs" in err_msg or "LimitExceeded" in err_code
+            ):
+                # 无静态 IP 且静态 IP 配额已满：通过关机→开机更换默认动态公网 IP
+                new_sip_name = None
+                if state != "stopped":
+                    client.stop_instance(instanceName=name)
+                    _wait_instance_state(client, name, {"stopped"}, timeout=120)
+                client.start_instance(instanceName=name)
+                _wait_instance_state(client, name, {"running"}, timeout=120)
+                time.sleep(2)
+                refreshed = client.get_instance(instanceName=name).get("instance") or {}
+                new_ip = refreshed.get("publicIpAddress")
+                return {
+                    "instance_name": name,
+                    "region": region,
+                    "old_ip": old_ip,
+                    "new_ip": new_ip,
+                    "static_ip_name": "",
+                    "message": "静态 IP 配额已满，已通过关机再开机更换默认公网 IP",
+                }
+            raise
 
         client.attach_static_ip(staticIpName=new_sip_name, instanceName=name)
-
-        if old_sip_name:
-            try:
-                client.release_static_ip(staticIpName=old_sip_name)
-            except Exception:  # noqa: BLE001
-                logger.exception("释放旧静态 IP 失败: %s", old_sip_name)
 
         # 稍等再读新 IP
         time.sleep(2)
@@ -924,17 +967,17 @@ def change_static_ip(
             "old_ip": old_ip,
             "new_ip": new_ip,
             "static_ip_name": new_sip_name,
-            "message": "已更换静态 IP",
+            "message": "已先释放旧静态 IP 并更换新静态 IP" if old_sip_name else "已分配并绑定新静态 IP",
         }
     except LightsailError:
-        if new_sip_name:
+        if allocated and new_sip_name:
             try:
                 client.release_static_ip(staticIpName=new_sip_name)
             except Exception:  # noqa: BLE001
                 logger.exception("回滚释放新静态 IP 失败: %s", new_sip_name)
         raise
     except Exception as exc:  # noqa: BLE001
-        if new_sip_name:
+        if allocated and new_sip_name:
             try:
                 client.release_static_ip(staticIpName=new_sip_name)
             except Exception:  # noqa: BLE001
