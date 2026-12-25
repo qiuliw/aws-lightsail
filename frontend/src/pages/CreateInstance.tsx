@@ -1,8 +1,61 @@
-import { Alert, Button, Card, Form, Input, Select, Switch, Typography, message, Space } from 'antd'
+import {
+  Alert,
+  Button,
+  Card,
+  Form,
+  Input,
+  InputNumber,
+  Modal,
+  Select,
+  Space,
+  Switch,
+  Table,
+  Tag,
+  Typography,
+  message,
+} from 'antd'
 import { useEffect, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import api, { CredentialItem, CredentialOut, getErrorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
+
+interface BatchCreateItem {
+  name: string
+  region: string
+  credential_id?: number | null
+  status: 'success' | 'error' | string
+  public_ip?: string | null
+  static_ip_name?: string | null
+  message: string
+}
+
+interface BatchCreateResult {
+  total: number
+  succeeded: int_or_num
+  failed: int_or_num
+  items: BatchCreateItem[]
+  password?: string
+}
+
+type int_or_num = number
+
+function csvEscape(v: unknown): string {
+  const s = v == null ? '' : String(v)
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`
+  return s
+}
+
+function downloadTextFile(filename: string, content: string, mime = 'text/plain;charset=utf-8') {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
 
 interface Region {
   name: string
@@ -50,6 +103,10 @@ export default function CreateInstancePage() {
   const [loadingMeta, setLoadingMeta] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [selectedPlatform, setSelectedPlatform] = useState<string | undefined>()
+  const [batchResult, setBatchResult] = useState<BatchCreateResult | null>(null)
+  const countVal = Form.useWatch('count', form) ?? 1
+  const startIndexVal = Form.useWatch('start_index', form) ?? 1
+  const nameVal = Form.useWatch('instance_name', form) || 'my-instance'
   const navigate = useNavigate()
 
   useEffect(() => {
@@ -134,17 +191,35 @@ export default function CreateInstancePage() {
         <Form
           form={form}
           layout="vertical"
-          initialValues={{ allocate_static_ip: true, open_all_ports: true }}
+          initialValues={{ allocate_static_ip: true, open_all_ports: true, count: 1, start_index: 1 }}
           onFinish={async (values) => {
             setSubmitting(true)
             try {
-              const { password_confirm: _confirm, ...payload } = values
+              const { password_confirm: _confirm, count, start_index, ...payload } = values
               if (selectedPlatform) payload.platform = selectedPlatform
+              const usedPassword = payload.password ? String(payload.password) : undefined
               // 未填写时不要传 password 字段，让后端走默认行为
               if (!payload.password) delete payload.password
-              const res = await api.post('/instances', payload, { timeout: 300000 })
-              message.success(res.data.message || '创建请求已提交')
-              navigate('/instances')
+              const totalCount = Number(count) || 1
+              if (totalCount > 1) {
+                const res = await api.post<BatchCreateResult>(
+                  '/instances/batch',
+                  { ...payload, count: totalCount, start_index: Number(start_index) || 1 },
+                  { timeout: 600000 },
+                )
+                setBatchResult({ ...res.data, password: usedPassword })
+                if (res.data.failed === 0) {
+                  message.success(`批量开通完成：成功 ${res.data.succeeded}/${res.data.total} 台`)
+                } else {
+                  message.warning(
+                    `批量开通完成：成功 ${res.data.succeeded} 台，失败 ${res.data.failed} 台`,
+                  )
+                }
+              } else {
+                const res = await api.post('/instances', payload, { timeout: 300000 })
+                message.success(res.data.message || '创建请求已提交')
+                navigate('/instances')
+              }
             } catch (err) {
               message.error(getErrorMessage(err))
             } finally {
@@ -184,7 +259,12 @@ export default function CreateInstancePage() {
 
           <Form.Item
             name="instance_name"
-            label="实例名称"
+            label={countVal > 1 ? '实例名称前缀' : '实例名称'}
+            extra={
+              countVal > 1
+                ? `将并发批量创建：${nameVal}-${startIndexVal} ～ ${nameVal}-${startIndexVal + countVal - 1}`
+                : undefined
+            }
             rules={[
               { required: true, message: '请输入名称' },
               {
@@ -195,6 +275,26 @@ export default function CreateInstancePage() {
           >
             <Input placeholder="my-instance" />
           </Form.Item>
+
+          <Space align="start" size="middle" style={{ width: '100%' }}>
+            <Form.Item
+              name="count"
+              label="开通数量"
+              extra="支持 1～20 台批量并发开通"
+              rules={[{ required: true, message: '请输入数量' }]}
+            >
+              <InputNumber min={1} max={20} precision={0} style={{ width: 160 }} />
+            </Form.Item>
+            {countVal > 1 && (
+              <Form.Item
+                name="start_index"
+                label="起始编号"
+                extra="自动拼接在名称前缀后"
+              >
+                <InputNumber min={1} max={9999} precision={0} style={{ width: 160 }} />
+              </Form.Item>
+            )}
+          </Space>
 
           <Form.Item
             name="blueprint_id"
@@ -293,10 +393,105 @@ export default function CreateInstancePage() {
           </Form.Item>
 
           <Button type="primary" htmlType="submit" loading={submitting} block>
-            创建
+            {countVal > 1 ? `批量开通 ${countVal} 台实例` : '创建'}
           </Button>
         </Form>
       </Card>
+
+      <Modal
+        title={
+          batchResult
+            ? `批量开通结果（成功 ${batchResult.succeeded} / 共 ${batchResult.total}）`
+            : '批量开通结果'
+        }
+        open={Boolean(batchResult)}
+        onCancel={() => setBatchResult(null)}
+        width={780}
+        footer={[
+          <Button
+            key="copy"
+            onClick={async () => {
+              if (!batchResult) return
+              const lines = batchResult.items
+                .filter((x) => x.status === 'success')
+                .map((x) =>
+                  [x.name, x.region, x.public_ip || '-', batchResult.password || '']
+                    .filter((p) => p !== '')
+                    .join(' | '),
+                )
+              if (!lines.length) {
+                message.warning('没有成功的实例可复制')
+                return
+              }
+              try {
+                await navigator.clipboard.writeText(lines.join('\n'))
+                message.success(`已复制 ${lines.length} 条记录`)
+              } catch {
+                downloadTextFile(`lightsail-batch-${Date.now()}.txt`, lines.join('\n'))
+                message.success('已下载 TXT 文件')
+              }
+            }}
+          >
+            复制成功列表
+          </Button>,
+          <Button
+            key="csv"
+            onClick={() => {
+              if (!batchResult) return
+              const header = ['名称', '地区', '状态', '公网IP', '静态IP名称', '自定义密码', '结果说明']
+              const rows = batchResult.items.map((x) => [
+                x.name,
+                x.region,
+                x.status,
+                x.public_ip || '',
+                x.static_ip_name || '',
+                x.status === 'success' ? batchResult.password || '' : '',
+                x.message,
+              ])
+              const csv = '\uFEFF' + [header, ...rows].map((r) => r.map(csvEscape).join(',')).join('\r\n')
+              downloadTextFile(
+                `lightsail-batch-${Date.now()}.csv`,
+                csv,
+                'text/csv;charset=utf-8',
+              )
+              message.success('已导出 CSV')
+            }}
+          >
+            导出 CSV
+          </Button>,
+          <Button
+            key="go"
+            type="primary"
+            onClick={() => {
+              setBatchResult(null)
+              navigate('/instances')
+            }}
+          >
+            前往实例列表
+          </Button>,
+        ]}
+      >
+        <Table
+          rowKey="name"
+          size="small"
+          pagination={false}
+          dataSource={batchResult?.items || []}
+          scroll={{ y: 360 }}
+          columns={[
+            { title: '名称', dataIndex: 'name', width: 160 },
+            { title: '地区', dataIndex: 'region', width: 130 },
+            { title: '公网 IP', dataIndex: 'public_ip', width: 140, render: (v) => v || '-' },
+            {
+              title: '状态',
+              dataIndex: 'status',
+              width: 90,
+              render: (v) =>
+                v === 'success' ? <Tag color="green">成功</Tag> : <Tag color="red">失败</Tag>,
+            },
+            { title: '说明', dataIndex: 'message' },
+          ]}
+        />
+      </Modal>
     </Space>
   )
 }

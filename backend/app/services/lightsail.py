@@ -760,9 +760,17 @@ def create_instance(
         if password:
             parts.append("已注入自定义密码（首次启动后生效）")
 
+        public_ip: str | None = None
+        try:
+            inst_info = client.get_instance(instanceName=instance_name).get("instance") or {}
+            public_ip = inst_info.get("publicIpAddress")
+        except Exception:  # noqa: BLE001
+            public_ip = None
+
         return {
             "name": instance_name,
             "region": region,
+            "public_ip": public_ip,
             "static_ip_name": static_ip_name,
             "message": "，".join(parts) if len(parts) == 1 else parts[0] + "，" + "，".join(parts[1:]),
         }

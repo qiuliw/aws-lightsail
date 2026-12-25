@@ -1,6 +1,7 @@
 import {
   Alert,
   Button,
+  Dropdown,
   Form,
   Input,
   InputNumber,
@@ -16,9 +17,32 @@ import {
   Switch,
 } from 'antd'
 import { useEffect, useState } from 'react'
+import type { Key } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import api, { CredentialItem, CredentialOut, Instance, getErrorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
+
+function instanceRowKey(r: Instance): string {
+  return `${r.credential_id}/${r.region}/${r.name}`
+}
+
+function csvEscape(v: unknown): string {
+  const s = v == null ? '' : String(v)
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`
+  return s
+}
+
+function downloadBlob(filename: string, content: string, mime: string) {
+  const blob = new Blob([content], { type: mime })
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = filename
+  document.body.appendChild(a)
+  a.click()
+  document.body.removeChild(a)
+  URL.revokeObjectURL(url)
+}
 
 const stateColor: Record<string, string> = {
   running: 'green',
@@ -36,8 +60,102 @@ export default function InstancesPage() {
   const [filterCred, setFilterCred] = useState<number | 'all'>('all')
   const [loading, setLoading] = useState(false)
   const [acting, setActing] = useState<string | null>(null)
+  const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [limitModal, setLimitModal] = useState<Instance | null>(null)
   const [limitForm] = Form.useForm()
+
+  const targetInstances = (): Instance[] => {
+    if (selectedKeys.length === 0) return data
+    const keySet = new Set(selectedKeys.map(String))
+    return data.filter((r) => keySet.has(instanceRowKey(r)))
+  }
+
+  const handleExport = async (mode: 'csv' | 'txt' | 'json' | 'copy-ips') => {
+    const rows = targetInstances()
+    if (!rows.length) {
+      message.warning('当前没有可导出的实例')
+      return
+    }
+    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19)
+    if (mode === 'copy-ips') {
+      const ips = rows.map((r) => r.public_ip).filter(Boolean) as string[]
+      if (!ips.length) {
+        message.warning('所选实例暂无公网 IP')
+        return
+      }
+      try {
+        await navigator.clipboard.writeText(ips.join('\n'))
+        message.success(`已复制 ${ips.length} 个公网 IP`)
+      } catch {
+        downloadBlob(`lightsail-ips-${stamp}.txt`, ips.join('\n'), 'text/plain;charset=utf-8')
+        message.success(`已下载 ${ips.length} 个公网 IP`)
+      }
+      return
+    }
+    if (mode === 'json') {
+      downloadBlob(
+        `lightsail-instances-${stamp}.json`,
+        JSON.stringify(rows, null, 2),
+        'application/json;charset=utf-8',
+      )
+      message.success(`已导出 ${rows.length} 台实例 (JSON)`)
+      return
+    }
+    if (mode === 'txt') {
+      const lines = rows.map((r) =>
+        [
+          r.name,
+          r.account_label || (r.credential_id ? `#${r.credential_id}` : '-'),
+          r.region,
+          r.public_ip || '-',
+          r.state,
+          r.bundle_id || '-',
+          r.blueprint_name || r.blueprint_id || '-',
+          r.note || '',
+        ].join(' | '),
+      )
+      downloadBlob(`lightsail-instances-${stamp}.txt`, lines.join('\n'), 'text/plain;charset=utf-8')
+      message.success(`已导出 ${rows.length} 台实例 (TXT)`)
+      return
+    }
+    const header = [
+      '名称',
+      'AWS账号',
+      '地区',
+      '可用区',
+      '状态',
+      '公网IP',
+      '是否静态IP',
+      '私网IP',
+      '系统镜像',
+      '套餐',
+      '当月流量(GB)',
+      '月流量限额(GB)',
+      '超限关机',
+      '备注',
+      '创建时间',
+    ]
+    const csvRows = rows.map((r) => [
+      r.name,
+      r.account_label || (r.credential_id ? `#${r.credential_id}` : ''),
+      r.region,
+      r.availability_zone || '',
+      r.state,
+      r.public_ip || '',
+      r.is_static_ip ? '是' : '否',
+      r.private_ip || '',
+      r.blueprint_name || r.blueprint_id || '',
+      r.bundle_id || '',
+      r.traffic ? r.traffic.total_gb : '',
+      r.monthly_limit_gb ?? '',
+      r.auto_stop_on_limit ? '开' : '关',
+      r.note || '',
+      r.created_at || '',
+    ])
+    const csv = '\uFEFF' + [header, ...csvRows].map((row) => row.map(csvEscape).join(',')).join('\r\n')
+    downloadBlob(`lightsail-instances-${stamp}.csv`, csv, 'text/csv;charset=utf-8')
+    message.success(`已导出 ${rows.length} 台实例 (CSV)`)
+  }
 
   const loadCreds = async () => {
     try {
@@ -131,6 +249,22 @@ export default function InstancesPage() {
           <Button type="primary" onClick={() => navigate('/create')}>
             开通实例
           </Button>
+          <Dropdown
+            menu={{
+              items: [
+                { key: 'csv', label: '导出 CSV（Excel）' },
+                { key: 'txt', label: '导出 TXT（每行一台）' },
+                { key: 'json', label: '导出 JSON' },
+                { type: 'divider' },
+                { key: 'copy-ips', label: '复制公网 IP 列表' },
+              ],
+              onClick: ({ key }) => void handleExport(key as 'csv' | 'txt' | 'json' | 'copy-ips'),
+            }}
+          >
+            <Button disabled={data.length === 0}>
+              {selectedKeys.length > 0 ? `批量导出 (${selectedKeys.length})` : '批量导出'}
+            </Button>
+          </Dropdown>
           <Button onClick={() => void load()} loading={loading}>
             刷新
           </Button>
@@ -139,7 +273,11 @@ export default function InstancesPage() {
 
       <Card>
         <Table
-          rowKey={(r) => `${r.credential_id}/${r.region}/${r.name}`}
+          rowKey={instanceRowKey}
+          rowSelection={{
+            selectedRowKeys: selectedKeys,
+            onChange: setSelectedKeys,
+          }}
           loading={loading}
           dataSource={data}
           scroll={{ x: 1200 }}

@@ -152,8 +152,31 @@ class CreateInstanceResponse(BaseModel):
     name: str
     region: str
     credential_id: int | None = None
+    public_ip: str | None = None
     static_ip_name: str | None = None
     message: str
+
+
+class InstanceBatchCreate(InstanceCreate):
+    count: int = Field(default=1, ge=1, le=20)
+    start_index: int = Field(default=1, ge=1, le=9999)
+
+
+class BatchCreateInstanceItem(BaseModel):
+    name: str
+    region: str
+    credential_id: int | None = None
+    status: str  # "success" | "error"
+    public_ip: str | None = None
+    static_ip_name: str | None = None
+    message: str
+
+
+class BatchCreateInstanceResponse(BaseModel):
+    total: int
+    succeeded: int
+    failed: int
+    items: list[BatchCreateInstanceItem]
 
 
 class ChangeIpResponse(BaseModel):

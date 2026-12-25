@@ -11,8 +11,11 @@ from app.database import get_db
 from app.deps import get_current_user
 from app.models import InstanceSetting, OperationLog, User
 from app.schemas import (
+    BatchCreateInstanceItem,
+    BatchCreateInstanceResponse,
     ChangeIpResponse,
     CreateInstanceResponse,
+    InstanceBatchCreate,
     InstanceCreate,
     InstanceOut,
     InstanceSettingsUpdate,
@@ -244,6 +247,7 @@ async def create_instance(
             name=result["name"],
             region=result["region"],
             credential_id=cred.id,
+            public_ip=result.get("public_ip"),
             static_ip_name=result.get("static_ip_name"),
             message=result.get("message") or "已提交",
         )
@@ -253,6 +257,120 @@ async def create_instance(
         raise HTTPException(status_code=400, detail=exc.message)
     finally:
         lock.release()
+
+
+@router.post("/batch", response_model=BatchCreateInstanceResponse)
+async def batch_create_instances(
+    body: InstanceBatchCreate,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> BatchCreateInstanceResponse:
+    ak, sk, cred = _keys(user, body.credential_id)
+    if body.count == 1:
+        names = [body.instance_name]
+    else:
+        names = [f"{body.instance_name}-{body.start_index + i}" for i in range(body.count)]
+
+    sem = asyncio.Semaphore(5)
+
+    async def create_one(inst_name: str) -> BatchCreateInstanceItem:
+        lock = _lock_for(user.id, cred.id, body.region, inst_name)
+        if not lock.acquire(blocking=False):
+            return BatchCreateInstanceItem(
+                name=inst_name,
+                region=body.region,
+                credential_id=cred.id,
+                status="error",
+                message="该实例正在执行其他操作，请稍后",
+            )
+        try:
+            async with sem:
+                result = await asyncio.to_thread(
+                    ls.create_instance,
+                    ak,
+                    sk,
+                    body.region,
+                    inst_name,
+                    body.blueprint_id,
+                    body.bundle_id,
+                    body.availability_zone,
+                    body.allocate_static_ip,
+                    body.password,
+                    body.platform,
+                    body.open_all_ports,
+                )
+            return BatchCreateInstanceItem(
+                name=result.get("name") or inst_name,
+                region=result.get("region") or body.region,
+                credential_id=cred.id,
+                status="success",
+                public_ip=result.get("public_ip"),
+                static_ip_name=result.get("static_ip_name"),
+                message=result.get("message") or "已提交",
+            )
+        except ls.LightsailError as exc:
+            return BatchCreateInstanceItem(
+                name=inst_name,
+                region=body.region,
+                credential_id=cred.id,
+                status="error",
+                message=exc.message,
+            )
+        except Exception as exc:  # noqa: BLE001
+            return BatchCreateInstanceItem(
+                name=inst_name,
+                region=body.region,
+                credential_id=cred.id,
+                status="error",
+                message=str(exc),
+            )
+        finally:
+            lock.release()
+
+    items = list(await asyncio.gather(*[create_one(n) for n in names]))
+    succeeded = 0
+    failed = 0
+    for item in items:
+        if item.status == "success":
+            succeeded += 1
+            setting = get_setting(db, user.id, item.region, item.name, cred.id)
+            if setting is None:
+                db.add(
+                    InstanceSetting(
+                        user_id=user.id,
+                        credential_id=cred.id,
+                        region=item.region,
+                        instance_name=item.name,
+                        auto_stop_on_limit=bool(user.auto_stop_on_limit_default),
+                    )
+                )
+            _log(
+                db,
+                user.id,
+                "create_instance",
+                item.region,
+                item.name,
+                "success",
+                f"{item.message} (batch, credential=#{cred.id})",
+            )
+        else:
+            failed += 1
+            _log(
+                db,
+                user.id,
+                "create_instance",
+                item.region,
+                item.name,
+                "error",
+                f"{item.message} (batch)",
+            )
+    db.commit()
+    return BatchCreateInstanceResponse(
+        total=len(items),
+        succeeded=succeeded,
+        failed=failed,
+        items=items,
+    )
 
 
 @router.post("/{region}/{name}/start", response_model=OperationResult)
