@@ -313,6 +313,12 @@ export default function InstancesPage() {
           }}
           loading={loading}
           dataSource={data}
+          pagination={{
+            defaultPageSize: 20,
+            showSizeChanger: true,
+            pageSizeOptions: ['20', '50', '100', '200'],
+            showTotal: (total) => `共 ${total} 台`,
+          }}
           scroll={{ x: 1200 }}
           columns={[
             {
