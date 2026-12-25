@@ -80,6 +80,19 @@ interface Blueprint {
   is_active: boolean
 }
 
+interface RegionQuota {
+  region: string
+  vcpu_quota?: number | null
+  vcpu_tier?: string | null
+  used_vcpu?: number | null
+  used_instance_count?: number | null
+  remaining_vcpu?: number | null
+  static_ip_quota?: number | null
+  used_static_ips?: number | null
+  remaining_static_ips?: number | null
+  message?: string | null
+}
+
 /** 镜像下拉文案：必须带上版本，否则多个 Ubuntu/Debian 会显示成同一项 */
 function blueprintLabel(b: Blueprint): string {
   const parts: string[] = [b.name || b.blueprint_id]
@@ -103,10 +116,20 @@ export default function CreateInstancePage() {
   const [loadingMeta, setLoadingMeta] = useState(false)
   const [submitting, setSubmitting] = useState(false)
   const [selectedPlatform, setSelectedPlatform] = useState<string | undefined>()
+  const [regionQuota, setRegionQuota] = useState<RegionQuota | null>(null)
   const [batchResult, setBatchResult] = useState<BatchCreateResult | null>(null)
   const countVal = Form.useWatch('count', form) ?? 1
   const startIndexVal = Form.useWatch('start_index', form) ?? 1
   const nameVal = Form.useWatch('instance_name', form) || 'my-instance'
+  const bundleIdVal = Form.useWatch('bundle_id', form)
+  const allocateStaticIpVal = Form.useWatch('allocate_static_ip', form) ?? true
+  const selectedBundle = bundles.find((b) => b.bundle_id === bundleIdVal)
+  const maxByQuota =
+    regionQuota?.remaining_vcpu != null && selectedBundle?.cpu_count && selectedBundle.cpu_count > 0
+      ? Math.floor(regionQuota.remaining_vcpu / selectedBundle.cpu_count)
+      : null
+  const effectiveMaxCount = maxByQuota != null ? Math.min(500, Math.max(1, maxByQuota)) : 500
+  const remainingStaticIps = regionQuota?.remaining_static_ips ?? null
   const navigate = useNavigate()
 
   useEffect(() => {
@@ -135,6 +158,7 @@ export default function CreateInstancePage() {
       setRegions(res.data)
       setBundles([])
       setBlueprints([])
+      setRegionQuota(null)
       form.setFieldsValue({ region: undefined, blueprint_id: undefined, bundle_id: undefined })
     } catch (err) {
       message.error(getErrorMessage(err))
@@ -143,15 +167,22 @@ export default function CreateInstancePage() {
 
   const loadCatalog = async (region: string, credentialId: number) => {
     setLoadingMeta(true)
+    setRegionQuota(null)
     form.setFieldsValue({ blueprint_id: undefined, bundle_id: undefined, password: undefined, password_confirm: undefined })
     setSelectedPlatform(undefined)
     try {
-      const [bRes, pRes] = await Promise.all([
+      const [bRes, pRes, qRes] = await Promise.all([
         api.get<Bundle[]>('/catalog/bundles', { params: { region, credential_id: credentialId } }),
         api.get<Blueprint[]>('/catalog/blueprints', {
           params: { region, credential_id: credentialId },
         }),
+        api
+          .get<RegionQuota>(`/credentials/${credentialId}/quotas`, { params: { region } })
+          .catch(() => null),
       ])
+      if (qRes?.data) {
+        setRegionQuota(qRes.data)
+      }
       setBundles(bRes.data.filter((b) => b.is_active !== false))
       const bps = pRes.data.filter((b) => b.is_active !== false)
       bps.sort((a, c) => {
@@ -205,7 +236,7 @@ export default function CreateInstancePage() {
                 const res = await api.post<BatchCreateResult>(
                   '/instances/batch',
                   { ...payload, count: totalCount, start_index: Number(start_index) || 1 },
-                  { timeout: 600000 },
+                  { timeout: 900000 },
                 )
                 setBatchResult({ ...res.data, password: usedPassword })
                 if (res.data.failed === 0) {
@@ -280,10 +311,25 @@ export default function CreateInstancePage() {
             <Form.Item
               name="count"
               label="开通数量"
-              extra="支持 1～20 台批量并发开通"
-              rules={[{ required: true, message: '请输入数量' }]}
+              extra={
+                maxByQuota != null
+                  ? `按当前区域剩余配额与所选套餐，最多可开 ${maxByQuota} 台`
+                  : '按所选区域与套餐配额动态限制（单次上限 500 台）'
+              }
+              rules={[
+                { required: true, message: '请输入数量' },
+                {
+                  validator: async (_, val) => {
+                    const n = Number(val)
+                    if (!n || n < 1) throw new Error('数量至少为 1')
+                    if (maxByQuota != null && n > maxByQuota) {
+                      throw new Error(`超出该区域剩余 vCPU 配额，最多可开 ${maxByQuota} 台`)
+                    }
+                  },
+                },
+              ]}
             >
-              <InputNumber min={1} max={20} precision={0} style={{ width: 160 }} />
+              <InputNumber min={1} max={effectiveMaxCount} precision={0} style={{ width: 160 }} />
             </Form.Item>
             {countVal > 1 && (
               <Form.Item
@@ -295,6 +341,45 @@ export default function CreateInstancePage() {
               </Form.Item>
             )}
           </Space>
+
+          {regionQuota && (
+            <Alert
+              type={maxByQuota === 0 ? 'error' : 'info'}
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={
+                <span>
+                  区域 <strong>{regionQuota.region}</strong> 实时配额：
+                  {regionQuota.vcpu_quota != null
+                    ? `剩余 ${regionQuota.remaining_vcpu ?? '?'} / ${regionQuota.vcpu_quota} vCPU`
+                    : 'vCPU 配额未知'}
+                  {regionQuota.static_ip_quota != null
+                    ? `，静态 IP 剩余 ${regionQuota.remaining_static_ips ?? '?'} / ${regionQuota.static_ip_quota} 个`
+                    : ''}
+                  {maxByQuota != null
+                    ? `；当前套餐（${selectedBundle?.cpu_count} vCPU）最多可开 ${maxByQuota} 台`
+                    : ''}
+                </span>
+              }
+            />
+          )}
+
+          {allocateStaticIpVal && remainingStaticIps != null && countVal > remainingStaticIps && (
+            <Alert
+              type="warning"
+              showIcon
+              style={{ marginBottom: 16 }}
+              message={`当前区域剩余静态 IP 配额仅 ${remainingStaticIps} 个，开通 ${countVal} 台时超出部分将无法绑定静态 IP（仍会分配默认公网 IP）。`}
+              action={
+                <Button
+                  size="small"
+                  onClick={() => form.setFieldsValue({ allocate_static_ip: false })}
+                >
+                  关闭自动静态 IP
+                </Button>
+              }
+            />
+          )}
 
           <Form.Item
             name="blueprint_id"

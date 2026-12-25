@@ -266,12 +266,42 @@ async def batch_create_instances(
     db: Session = Depends(get_db),
 ) -> BatchCreateInstanceResponse:
     ak, sk, cred = _keys(user, body.credential_id)
+
+    # 尽力按该区域实时 vCPU 配额做前置校验（若 Service Quotas 不可用则不拦截）
+    if body.count > 1:
+        try:
+            q, bundles = await asyncio.gather(
+                asyncio.to_thread(ls.get_lightsail_account_quotas, ak, sk, body.region, True),
+                asyncio.to_thread(ls.get_bundles, ak, sk, body.region),
+            )
+            remaining_vcpu = q.get("remaining_vcpu")
+            bundle_match = next(
+                (b for b in bundles if b.get("bundle_id") == body.bundle_id), None
+            )
+            cpu_per_inst = (bundle_match or {}).get("cpu_count")
+            if remaining_vcpu is not None and cpu_per_inst and cpu_per_inst > 0:
+                max_by_quota = int(float(remaining_vcpu) // float(cpu_per_inst))
+                needed_vcpu = body.count * cpu_per_inst
+                if body.count > max_by_quota:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=(
+                            f"超出区域 {body.region} 剩余配额：当前剩余约 {remaining_vcpu:g} vCPU，"
+                            f"所选套餐每台需 {cpu_per_inst} vCPU（共需 {needed_vcpu} vCPU），"
+                            f"最多可开 {max_by_quota} 台"
+                        ),
+                    )
+        except HTTPException:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
+
     if body.count == 1:
         names = [body.instance_name]
     else:
         names = [f"{body.instance_name}-{body.start_index + i}" for i in range(body.count)]
 
-    sem = asyncio.Semaphore(5)
+    sem = asyncio.Semaphore(8)
 
     async def create_one(inst_name: str) -> BatchCreateInstanceItem:
         lock = _lock_for(user.id, cred.id, body.region, inst_name)

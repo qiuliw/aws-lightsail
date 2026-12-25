@@ -195,6 +195,8 @@ def get_lightsail_account_quotas(
         "used_vcpu": None,
         "used_instance_count": None,
         "remaining_vcpu": None,
+        "used_static_ips": None,
+        "remaining_static_ips": None,
         "quotas": [],
         "message": None,
         "error": None,
@@ -275,8 +277,13 @@ def get_lightsail_account_quotas(
                 usage = _sum_vcpu_usage_in_region(access_key_id, secret_access_key, region)
                 result["used_vcpu"] = usage["used_vcpu"]
                 result["used_instance_count"] = usage["instance_count"]
+                result["used_static_ips"] = usage["used_static_ips"]
                 if vcpu is not None:
                     result["remaining_vcpu"] = max(0.0, float(vcpu) - float(usage["used_vcpu"]))
+                if static_ips is not None:
+                    result["remaining_static_ips"] = max(
+                        0, int(static_ips) - int(usage["used_static_ips"])
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("统计 vCPU 用量失败: %s", exc)
 
@@ -322,7 +329,16 @@ def _sum_vcpu_usage_in_region(
     for inst in instances:
         bid = inst.get("bundleId") or ""
         used += cpu_by_bundle.get(bid, 1)
-    return {"used_vcpu": used, "instance_count": len(instances)}
+    used_static_ips = 0
+    try:
+        used_static_ips = len(_paginate_static_ips(client))
+    except Exception:  # noqa: BLE001
+        logger.warning("统计静态 IP 用量失败")
+    return {
+        "used_vcpu": used,
+        "instance_count": len(instances),
+        "used_static_ips": used_static_ips,
+    }
 
 
 def _raise_from_aws(exc: Exception) -> None:
@@ -683,6 +699,27 @@ def open_all_instance_ports(client, instance_name: str) -> None:
         )
 
 
+_THROTTLE_ERROR_CODES = {
+    "Throttling",
+    "ThrottlingException",
+    "TooManyRequestsException",
+    "RequestLimitExceeded",
+    "LimitExceededException",
+}
+
+
+def _call_with_throttle_retry(fn, *args, max_retries: int = 4, **kwargs):
+    for attempt in range(max_retries + 1):
+        try:
+            return fn(*args, **kwargs)
+        except ClientError as exc:
+            code = exc.response.get("Error", {}).get("Code", "")
+            if code in _THROTTLE_ERROR_CODES and attempt < max_retries:
+                time.sleep(min(8.0, 1.0 * (2**attempt)))
+                continue
+            raise
+
+
 def create_instance(
     access_key_id: str,
     secret_access_key: str,
@@ -716,7 +753,7 @@ def create_instance(
                 password, platform=platform, blueprint_id=blueprint_id
             )
 
-        client.create_instances(**create_kwargs)
+        _call_with_throttle_retry(client.create_instances, **create_kwargs)
 
         # 等待实例离开 pending，再配置防火墙 / 静态 IP
         _wait_instance_not_pending(client, instance_name, timeout=120)
@@ -725,7 +762,7 @@ def create_instance(
         firewall_error: str | None = None
         if open_all_ports:
             try:
-                open_all_instance_ports(client, instance_name)
+                _call_with_throttle_retry(open_all_instance_ports, client, instance_name)
                 firewall_opened = True
             except Exception as exc:  # noqa: BLE001
                 # 实例已创建成功，防火墙失败不整体失败
@@ -737,8 +774,12 @@ def create_instance(
         if allocate_static_ip:
             static_ip_name = f"{instance_name}-sip-{int(time.time())}"
             try:
-                client.allocate_static_ip(staticIpName=static_ip_name)
-                client.attach_static_ip(staticIpName=static_ip_name, instanceName=instance_name)
+                _call_with_throttle_retry(client.allocate_static_ip, staticIpName=static_ip_name)
+                _call_with_throttle_retry(
+                    client.attach_static_ip,
+                    staticIpName=static_ip_name,
+                    instanceName=instance_name,
+                )
             except Exception:
                 # 绑定失败时尽量释放，避免残留计费
                 try:

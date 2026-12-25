@@ -157,8 +157,21 @@ class CreateInstanceResponse(BaseModel):
     message: str
 
 
+class RegionQuotaOut(BaseModel):
+    region: str
+    vcpu_quota: float | None = None
+    vcpu_tier: str | None = None
+    used_vcpu: float | None = None
+    used_instance_count: int | None = None
+    remaining_vcpu: float | None = None
+    static_ip_quota: float | None = None
+    used_static_ips: int | None = None
+    remaining_static_ips: int | None = None
+    message: str | None = None
+
+
 class InstanceBatchCreate(InstanceCreate):
-    count: int = Field(default=1, ge=1, le=20)
+    count: int = Field(default=1, ge=1, le=500)
     start_index: int = Field(default=1, ge=1, le=9999)
 
 

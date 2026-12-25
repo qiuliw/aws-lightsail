@@ -1,6 +1,6 @@
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -11,6 +11,7 @@ from app.schemas import (
     CredentialItem,
     CredentialOut,
     CredentialUpdate,
+    RegionQuotaOut,
 )
 from app.security import decrypt_secret, encrypt_secret, mask_access_key
 from app.services import lightsail as ls
@@ -246,6 +247,41 @@ def validate_one(
     db.commit()
     db.refresh(cred)
     return _item(cred)
+
+
+@router.get("/{credential_id}/quotas", response_model=RegionQuotaOut)
+def get_region_quotas(
+    credential_id: int,
+    region: str = Query("us-east-1"),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> RegionQuotaOut:
+    """实时查询指定区域 Lightsail 配额与当前用量（供开通页按配额动态限制数量）。"""
+    cred = (
+        db.query(AwsCredential)
+        .filter(AwsCredential.id == credential_id, AwsCredential.user_id == user.id)
+        .first()
+    )
+    if not cred:
+        raise HTTPException(status_code=404, detail="凭证不存在")
+    try:
+        ak = decrypt_secret(cred.access_key_id_enc)
+        sk = decrypt_secret(cred.secret_access_key_enc)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"解密凭证失败: {exc}")
+    q = ls.get_lightsail_account_quotas(ak, sk, region=region, include_usage=True)
+    return RegionQuotaOut(
+        region=region,
+        vcpu_quota=q.get("vcpu_quota"),
+        vcpu_tier=q.get("vcpu_tier"),
+        used_vcpu=q.get("used_vcpu"),
+        used_instance_count=q.get("used_instance_count"),
+        remaining_vcpu=q.get("remaining_vcpu"),
+        static_ip_quota=q.get("static_ip_quota"),
+        used_static_ips=q.get("used_static_ips"),
+        remaining_static_ips=q.get("remaining_static_ips"),
+        message=q.get("message"),
+    )
 
 
 @router.post("/{credential_id}/quotas", response_model=CredentialItem)
