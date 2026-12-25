@@ -601,6 +601,96 @@ def get_default_key_pair_pem(
         return None
 
 
+def enable_ssh_password_via_key(
+    host: str,
+    username: str,
+    pem_text: str,
+    password: str | None = None,
+    port: int = 22,
+    timeout: int = 15,
+) -> str:
+    """使用区域默认 .pem 私钥 SSH 登录目标 Linux 实例，显式开启 sshd 密码认证（并可选重置密码）。"""
+    import io
+
+    import paramiko
+
+    if password:
+        _validate_instance_password(password, windows=False)
+
+    pkey = None
+    for cls in (paramiko.RSAKey, paramiko.Ed25519Key, paramiko.ECDSAKey):
+        try:
+            pkey = cls.from_private_key(io.StringIO(pem_text))
+            break
+        except Exception:  # noqa: BLE001
+            continue
+    if pkey is None:
+        raise LightsailError("无法解析区域默认 SSH 私钥", code="InvalidKey")
+
+    script_lines = ["#!/bin/bash", "set -e"]
+    if password:
+        b64 = base64.b64encode(password.encode("utf-8")).decode("ascii")
+        script_lines.extend(
+            [
+                f"PASS=$(printf '%s' '{b64}' | base64 -d)",
+                "for u in ubuntu admin debian ec2-user bitnami centos rocky almalinux fedora; do",
+                '  if id "$u" >/dev/null 2>&1; then echo "$u:$PASS" | chpasswd; fi',
+                "done",
+                'echo "root:$PASS" | chpasswd',
+            ]
+        )
+    script_lines.extend(
+        [
+            "if [ -d /etc/ssh/sshd_config.d ]; then",
+            "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true",
+            "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config.d/*.conf 2>/dev/null || true",
+            "  cat > /etc/ssh/sshd_config.d/00-custom-password-auth.conf <<'EOF'",
+            "PasswordAuthentication yes",
+            "PermitRootLogin yes",
+            "KbdInteractiveAuthentication yes",
+            "EOF",
+            "fi",
+            "if [ -f /etc/ssh/sshd_config ]; then",
+            "  sed -i 's/^#\\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config",
+            "  sed -i 's/^#\\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config",
+            "  sed -i 's/^#\\?KbdInteractiveAuthentication.*/KbdInteractiveAuthentication yes/' /etc/ssh/sshd_config",
+            "fi",
+            "sshd -t",
+            "systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || service ssh restart 2>/dev/null || service sshd restart",
+        ]
+    )
+    script = "\n".join(script_lines) + "\n"
+
+    ssh = paramiko.SSHClient()
+    ssh.set_missing_host_key_policy(paramiko.AutoAddPolicy())
+    try:
+        ssh.connect(
+            hostname=host,
+            port=port,
+            username=username or "ubuntu",
+            pkey=pkey,
+            timeout=timeout,
+            banner_timeout=timeout,
+            auth_timeout=timeout,
+            look_for_keys=False,
+            allow_agent=False,
+        )
+        stdin, stdout, stderr = ssh.exec_command("sudo bash -s", timeout=30)
+        stdin.write(script)
+        stdin.channel.shutdown_write()
+        rc = stdout.channel.recv_exit_status()
+        err_text = stderr.read().decode("utf-8", errors="ignore").strip()
+        if rc != 0:
+            raise LightsailError(f"远端执行失败 (rc={rc}): {err_text or 'unknown error'}")
+        return "已开启 SSH 密码登录并更新密码" if password else "已开启 SSH 密码登录"
+    except LightsailError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise LightsailError(f"SSH 连接或执行失败: {exc}") from exc
+    finally:
+        ssh.close()
+
+
 def _is_windows_platform(platform: str | None, blueprint_id: str | None = None) -> bool:
     p = (platform or "").strip().upper()
     if p in {"WINDOWS", "WIN", "WINDOWS_SERVER"}:

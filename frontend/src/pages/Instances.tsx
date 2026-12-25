@@ -75,6 +75,7 @@ const batchActionLabels: Record<string, string> = {
   stop: '批量关机',
   reboot: '批量重启',
   'change-ip': '批量换 IP',
+  'enable-ssh-password': '批量开启 SSH 密码登录',
   delete: '批量删除',
 }
 
@@ -90,6 +91,8 @@ export default function InstancesPage() {
   const [batchResult, setBatchResult] = useState<BatchActionResponse | null>(null)
   const [batchPwdModal, setBatchPwdModal] = useState(false)
   const [batchPwdValue, setBatchPwdValue] = useState('')
+  const [sshPwdModal, setSshPwdModal] = useState(false)
+  const [sshPwdValue, setSshPwdValue] = useState('')
   const [acting, setActing] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [limitModal, setLimitModal] = useState<Instance | null>(null)
@@ -382,11 +385,17 @@ export default function InstancesPage() {
                 { key: 'stop', label: '批量关机' },
                 { key: 'reboot', label: '批量重启' },
                 { key: 'change-ip', label: '批量换 IP' },
-                { key: 'set-password', label: '批量补录密码（导出用）' },
+                { key: 'enable-ssh-password', label: '开启 SSH 密码登录' },
+                { key: 'set-password', label: '批量补录密码（仅导出用）' },
                 { type: 'divider' },
                 { key: 'delete', label: '批量删除', danger: true },
               ],
               onClick: ({ key }) => {
+                if (key === 'enable-ssh-password') {
+                  setSshPwdValue('')
+                  setSshPwdModal(true)
+                  return
+                }
                 if (key === 'set-password') {
                   setBatchPwdValue('')
                   setBatchPwdModal(true)
@@ -606,6 +615,60 @@ export default function InstancesPage() {
             <Input.Password placeholder="可选，留空清除记录" autoComplete="new-password" />
           </Form.Item>
         </Form>
+      </Modal>
+
+      <Modal
+        title={`开启 SSH 密码登录（已选 ${selectedKeys.length} 台）`}
+        open={sshPwdModal}
+        onCancel={() => setSshPwdModal(false)}
+        confirmLoading={batchActing}
+        okText="立即执行"
+        onOk={async () => {
+          const rows = selectedInstances()
+          if (!rows.length) return
+          setBatchActing(true)
+          try {
+            const res = await api.post<BatchActionResponse>(
+              '/instances/batch-enable-ssh-password',
+              {
+                password: sshPwdValue || undefined,
+                targets: rows.map((r) => ({
+                  credential_id: r.credential_id || undefined,
+                  region: r.region,
+                  name: r.name,
+                })),
+              },
+              { timeout: 300000 },
+            )
+            const r = res.data
+            if (r.failed === 0) {
+              message.success(`已为 ${r.succeeded}/${r.total} 台实例开启 SSH 密码登录`)
+            } else {
+              message.warning(`完成：成功 ${r.succeeded} 台，失败 ${r.failed} 台`)
+            }
+            setSshPwdModal(false)
+            setBatchResult(r)
+            void load()
+          } catch (err) {
+            message.error(getErrorMessage(err, '执行失败'))
+          } finally {
+            setBatchActing(false)
+          }
+        }}
+      >
+        <Alert
+          type="info"
+          showIcon
+          style={{ marginBottom: 12 }}
+          message="将通过对应区域的 Lightsail 默认私钥 SSH 登录每台机器，写入 00-custom-password-auth.conf 并重启 sshd，使密码认证生效。"
+          description="下方密码可选：填写后会同步修改服务器密码并加密落库（便于导出）；留空则仅开启 sshd 密码认证，不改原密码。"
+        />
+        <Input.Password
+          value={sshPwdValue}
+          onChange={(e) => setSshPwdValue(e.target.value)}
+          placeholder="可选：输入要统一设置的新 SSH 密码（8-64位）"
+          autoComplete="new-password"
+        />
       </Modal>
 
       <Modal
