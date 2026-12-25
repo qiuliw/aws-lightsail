@@ -108,6 +108,8 @@ class InstanceSetting(Base):
     # 勾选后超限才自动关机；默认 False 仅告警
     auto_stop_on_limit: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     note: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # 加密保存创建时设置的自定义密码，用于后续批量导出
+    password_enc: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="instance_settings")

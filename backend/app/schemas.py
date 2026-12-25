@@ -134,6 +134,9 @@ class InstanceOut(BaseModel):
     state: str
     public_ip: str | None = None
     private_ip: str | None = None
+    username: str | None = None
+    password: str | None = None
+    ssh_key_name: str | None = None
     blueprint_id: str | None = None
     blueprint_name: str | None = None
     bundle_id: str | None = None

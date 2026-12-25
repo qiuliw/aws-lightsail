@@ -95,6 +95,9 @@ export interface Instance {
   state: string
   public_ip?: string | null
   private_ip?: string | null
+  username?: string | null
+  password?: string | null
+  ssh_key_name?: string | null
   blueprint_id?: string | null
   blueprint_name?: string | null
   bundle_id?: string | null

@@ -535,6 +535,8 @@ def list_instances_in_region(
                     "state": state,
                     "public_ip": inst.get("publicIpAddress"),
                     "private_ip": inst.get("privateIpAddress"),
+                    "username": inst.get("username"),
+                    "ssh_key_name": inst.get("sshKeyName"),
                     "blueprint_id": inst.get("blueprintId"),
                     "blueprint_name": inst.get("blueprintName"),
                     "bundle_id": inst.get("bundleId"),
@@ -572,6 +574,8 @@ def get_instance(
             "state": state,
             "public_ip": inst.get("publicIpAddress"),
             "private_ip": inst.get("privateIpAddress"),
+            "username": inst.get("username"),
+            "ssh_key_name": inst.get("sshKeyName"),
             "blueprint_id": inst.get("blueprintId"),
             "blueprint_name": inst.get("blueprintName"),
             "bundle_id": inst.get("bundleId"),
@@ -582,6 +586,19 @@ def get_instance(
     except Exception as exc:  # noqa: BLE001
         _raise_from_aws(exc)
         return {}
+
+
+def get_default_key_pair_pem(
+    access_key_id: str, secret_access_key: str, region: str
+) -> str | None:
+    """获取指定区域 Lightsail 默认 SSH 私钥（PEM 文本）。"""
+    try:
+        client = make_client(access_key_id, secret_access_key, region)
+        resp = client.download_default_key_pair()
+        return resp.get("privateKeyBase64") or None
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("获取区域 %s 默认 SSH 私钥失败: %s", region, exc)
+        return None
 
 
 def _is_windows_platform(platform: str | None, blueprint_id: str | None = None) -> bool:

@@ -71,6 +71,10 @@ def migrate_schema() -> None:
     if "users" in tables:
         _add_column_if_missing("users", "auto_stop_on_limit_default BOOLEAN DEFAULT 0 NOT NULL")
 
+    # instance_settings 新列
+    if "instance_settings" in tables:
+        _add_column_if_missing("instance_settings", "password_enc TEXT")
+
     # aws_credentials：若仍有 user_id 唯一约束（旧版一对一），重建为多对一
     if "aws_credentials" in tables:
         cols = _sqlite_columns("aws_credentials")

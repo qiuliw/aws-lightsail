@@ -1,10 +1,18 @@
 from __future__ import annotations
 
 import asyncio
+import csv
+import io
+import json
 import logging
+import re
+import zipfile
+from datetime import datetime, timezone
 from threading import Lock
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -22,6 +30,7 @@ from app.schemas import (
     InstanceTraffic,
     OperationResult,
 )
+from app.security import decrypt_secret, encrypt_secret
 from app.services import lightsail as ls
 from app.services.traffic import (
     NoCredentialsError,
@@ -92,6 +101,12 @@ def _to_out(
     if traffic.get("limit_gb") is None:
         traffic["limit_gb"] = limit
         traffic["over_limit"] = limit is not None and traffic.get("total_gb", 0) > limit
+    saved_password: str | None = None
+    if setting and setting.password_enc:
+        try:
+            saved_password = decrypt_secret(setting.password_enc)
+        except Exception:  # noqa: BLE001
+            saved_password = None
     return InstanceOut(
         name=name,
         region=region,
@@ -99,6 +114,9 @@ def _to_out(
         state=raw.get("state") or "unknown",
         public_ip=raw.get("public_ip"),
         private_ip=raw.get("private_ip"),
+        username=raw.get("username"),
+        password=saved_password,
+        ssh_key_name=raw.get("ssh_key_name"),
         blueprint_id=raw.get("blueprint_id"),
         blueprint_name=raw.get("blueprint_name"),
         bundle_id=raw.get("bundle_id"),
@@ -181,6 +199,168 @@ async def list_instances(
     return instances
 
 
+class ExportInstancesRequest(BaseModel):
+    instances: list[InstanceOut]
+    format: str = "zip"  # "zip" | "json"
+
+
+def _safe_filename_part(s: str) -> str:
+    return re.sub(r"[^a-zA-Z0-9._-]+", "_", s).strip("_") or "default"
+
+
+@router.post("/export/bundle")
+async def export_instances_bundle(
+    body: ExportInstancesRequest,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> Response:
+    """批量导出服务器信息（含自定义密码与各区域 Lightsail 默认 SSH 私钥 .pem）。"""
+    if not body.instances:
+        raise HTTPException(status_code=400, detail="导出列表为空")
+
+    # 收集唯一 (credential_id, region) 并并发拉取对应区域的默认 SSH 私钥
+    pairs: set[tuple[int | None, str]] = {
+        (inst.credential_id, inst.region) for inst in body.instances
+    }
+    sem = asyncio.Semaphore(5)
+
+    async def fetch_key(cred_id: int | None, region: str) -> tuple[tuple[int | None, str], str | None]:
+        async with sem:
+            try:
+                ak, sk, _ = _keys(user, cred_id)
+                pem = await asyncio.to_thread(ls.get_default_key_pair_pem, ak, sk, region)
+                return (cred_id, region), pem
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("拉取私钥失败 cred=%s region=%s: %s", cred_id, region, exc)
+                return (cred_id, region), None
+
+    key_results = await asyncio.gather(*[fetch_key(cid, reg) for cid, reg in pairs])
+    pem_map: dict[tuple[int | None, str], str | None] = dict(key_results)
+
+    # 补充从 DB 解密密码（防止前端未带或最新密码已更新）
+    enriched: list[dict] = []
+    key_files: dict[str, str] = {}
+    for inst in body.instances:
+        pwd = inst.password
+        if not pwd and inst.credential_id is not None:
+            setting = get_setting(db, user.id, inst.region, inst.name, inst.credential_id)
+            if setting and setting.password_enc:
+                try:
+                    pwd = decrypt_secret(setting.password_enc)
+                except Exception:  # noqa: BLE001
+                    pwd = None
+        pem = pem_map.get((inst.credential_id, inst.region))
+        acct_slug = _safe_filename_part(
+            inst.account_label or (f"cred{inst.credential_id}" if inst.credential_id else "default")
+        )
+        key_rel = f"keys/{acct_slug}_{inst.region}_default.pem" if pem else ""
+        if pem and key_rel not in key_files:
+            key_files[key_rel] = pem
+
+        row = inst.model_dump(mode="json")
+        row["password"] = pwd or ""
+        row["ssh_key_file"] = key_rel
+        row["ssh_private_key"] = pem or ""
+        enriched.append(row)
+
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    if body.format == "json":
+        payload = json.dumps(enriched, ensure_ascii=False, indent=2).encode("utf-8")
+        return Response(
+            content=payload,
+            media_type="application/json; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="lightsail-servers-{stamp}.json"'
+            },
+        )
+
+    # 生成 ZIP：servers.csv + servers.txt + servers.json + keys/*.pem
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        # 1. servers.csv (UTF-8 BOM)
+        csv_io = io.StringIO()
+        writer = csv.writer(csv_io)
+        writer.writerow(
+            [
+                "名称",
+                "AWS账号",
+                "地区",
+                "可用区",
+                "状态",
+                "公网IP",
+                "是否静态IP",
+                "私网IP",
+                "登录用户名",
+                "自定义密码",
+                "密钥名称",
+                "私钥文件路径",
+                "系统镜像",
+                "套餐",
+                "当月流量(GB)",
+                "月流量限额(GB)",
+                "备注",
+                "创建时间",
+            ]
+        )
+        for r in enriched:
+            traffic = r.get("traffic") or {}
+            writer.writerow(
+                [
+                    r.get("name", ""),
+                    r.get("account_label") or (f"#{r.get('credential_id')}" if r.get("credential_id") else ""),
+                    r.get("region", ""),
+                    r.get("availability_zone") or "",
+                    r.get("state", ""),
+                    r.get("public_ip") or "",
+                    "是" if r.get("is_static_ip") else "否",
+                    r.get("private_ip") or "",
+                    r.get("username") or "",
+                    r.get("password") or "",
+                    r.get("ssh_key_name") or "",
+                    r.get("ssh_key_file") or "",
+                    r.get("blueprint_name") or r.get("blueprint_id") or "",
+                    r.get("bundle_id") or "",
+                    traffic.get("total_gb", ""),
+                    r.get("monthly_limit_gb") if r.get("monthly_limit_gb") is not None else "",
+                    r.get("note") or "",
+                    r.get("created_at") or "",
+                ]
+            )
+        zf.writestr("servers.csv", "\ufeff" + csv_io.getvalue())
+
+        # 2. servers.txt
+        txt_lines = []
+        for r in enriched:
+            txt_lines.append(
+                " | ".join(
+                    [
+                        r.get("name") or "-",
+                        r.get("region") or "-",
+                        r.get("public_ip") or "-",
+                        r.get("username") or "-",
+                        r.get("password") or "-",
+                        r.get("ssh_key_file") or "-",
+                        r.get("bundle_id") or "-",
+                        r.get("note") or "",
+                    ]
+                )
+            )
+        zf.writestr("servers.txt", "\n".join(txt_lines) + "\n")
+
+        # 3. servers.json (含完整私钥内容)
+        zf.writestr("servers.json", json.dumps(enriched, ensure_ascii=False, indent=2))
+
+        # 4. keys/*.pem
+        for rel_path, pem_text in key_files.items():
+            zf.writestr(rel_path, pem_text)
+
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="lightsail-servers-{stamp}.zip"'},
+    )
+
+
 @router.get("/{region}/{name}", response_model=InstanceOut)
 async def get_instance(
     region: str,
@@ -222,7 +402,7 @@ async def create_instance(
             body.platform,
             body.open_all_ports,
         )
-        # 写入默认设置（含用户级 auto_stop 默认）
+        # 写入默认设置（含用户级 auto_stop 默认与加密后的自定义密码）
         setting = get_setting(db, user.id, body.region, body.instance_name, cred.id)
         if setting is None:
             setting = InstanceSetting(
@@ -231,7 +411,11 @@ async def create_instance(
                 region=body.region,
                 instance_name=body.instance_name,
                 auto_stop_on_limit=bool(user.auto_stop_on_limit_default),
+                password_enc=encrypt_secret(body.password) if body.password else None,
             )
+            db.add(setting)
+        elif body.password:
+            setting.password_enc = encrypt_secret(body.password)
             db.add(setting)
         _log(
             db,
@@ -372,8 +556,12 @@ async def batch_create_instances(
                         region=item.region,
                         instance_name=item.name,
                         auto_stop_on_limit=bool(user.auto_stop_on_limit_default),
+                        password_enc=encrypt_secret(body.password) if body.password else None,
                     )
                 )
+            elif body.password:
+                setting.password_enc = encrypt_secret(body.password)
+                db.add(setting)
             _log(
                 db,
                 user.id,

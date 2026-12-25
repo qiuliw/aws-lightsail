@@ -59,6 +59,7 @@ export default function InstancesPage() {
   const [creds, setCreds] = useState<CredentialItem[]>([])
   const [filterCred, setFilterCred] = useState<number | 'all'>('all')
   const [loading, setLoading] = useState(false)
+  const [exporting, setExporting] = useState(false)
   const [acting, setActing] = useState<string | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<Key[]>([])
   const [limitModal, setLimitModal] = useState<Instance | null>(null)
@@ -70,13 +71,44 @@ export default function InstancesPage() {
     return data.filter((r) => keySet.has(instanceRowKey(r)))
   }
 
-  const handleExport = async (mode: 'csv' | 'txt' | 'json' | 'copy-ips') => {
+  const handleExport = async (mode: 'zip' | 'csv' | 'txt' | 'json' | 'copy-ips') => {
     const rows = targetInstances()
     if (!rows.length) {
       message.warning('当前没有可导出的实例')
       return
     }
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19)
+    if (mode === 'zip' || mode === 'json') {
+      setExporting(true)
+      try {
+        const res = await api.post(
+          '/instances/export/bundle',
+          { instances: rows, format: mode },
+          { responseType: 'blob', timeout: 120000 },
+        )
+        const blob = new Blob([res.data], {
+          type: mode === 'zip' ? 'application/zip' : 'application/json;charset=utf-8',
+        })
+        const url = URL.createObjectURL(blob)
+        const a = document.createElement('a')
+        a.href = url
+        a.download = `lightsail-servers-${stamp}.${mode}`
+        document.body.appendChild(a)
+        a.click()
+        document.body.removeChild(a)
+        URL.revokeObjectURL(url)
+        message.success(
+          mode === 'zip'
+            ? `已导出 ${rows.length} 台服务器完整包（含密码与 .pem 私钥）`
+            : `已导出 ${rows.length} 台服务器 JSON（含密码与私钥）`,
+        )
+      } catch (err) {
+        message.error(getErrorMessage(err, '导出失败'))
+      } finally {
+        setExporting(false)
+      }
+      return
+    }
     if (mode === 'copy-ips') {
       const ips = rows.map((r) => r.public_ip).filter(Boolean) as string[]
       if (!ips.length) {
@@ -92,15 +124,6 @@ export default function InstancesPage() {
       }
       return
     }
-    if (mode === 'json') {
-      downloadBlob(
-        `lightsail-instances-${stamp}.json`,
-        JSON.stringify(rows, null, 2),
-        'application/json;charset=utf-8',
-      )
-      message.success(`已导出 ${rows.length} 台实例 (JSON)`)
-      return
-    }
     if (mode === 'txt') {
       const lines = rows.map((r) =>
         [
@@ -108,9 +131,11 @@ export default function InstancesPage() {
           r.account_label || (r.credential_id ? `#${r.credential_id}` : '-'),
           r.region,
           r.public_ip || '-',
+          r.username || '-',
+          r.password || '-',
+          r.ssh_key_name || '-',
           r.state,
           r.bundle_id || '-',
-          r.blueprint_name || r.blueprint_id || '-',
           r.note || '',
         ].join(' | '),
       )
@@ -127,6 +152,9 @@ export default function InstancesPage() {
       '公网IP',
       '是否静态IP',
       '私网IP',
+      '登录用户名',
+      '自定义密码',
+      '密钥名称',
       '系统镜像',
       '套餐',
       '当月流量(GB)',
@@ -144,6 +172,9 @@ export default function InstancesPage() {
       r.public_ip || '',
       r.is_static_ip ? '是' : '否',
       r.private_ip || '',
+      r.username || '',
+      r.password || '',
+      r.ssh_key_name || '',
       r.blueprint_name || r.blueprint_id || '',
       r.bundle_id || '',
       r.traffic ? r.traffic.total_gb : '',
@@ -252,16 +283,18 @@ export default function InstancesPage() {
           <Dropdown
             menu={{
               items: [
-                { key: 'csv', label: '导出 CSV（Excel）' },
-                { key: 'txt', label: '导出 TXT（每行一台）' },
-                { key: 'json', label: '导出 JSON' },
+                { key: 'zip', label: '导出完整包 ZIP（含密码 + .pem 私钥）' },
+                { key: 'json', label: '导出 JSON（含密码 + 私钥文本）' },
+                { key: 'csv', label: '导出 CSV（含用户名/密码/密钥名）' },
+                { key: 'txt', label: '导出 TXT（每行一台，含用户名/密码）' },
                 { type: 'divider' },
                 { key: 'copy-ips', label: '复制公网 IP 列表' },
               ],
-              onClick: ({ key }) => void handleExport(key as 'csv' | 'txt' | 'json' | 'copy-ips'),
+              onClick: ({ key }) =>
+                void handleExport(key as 'zip' | 'csv' | 'txt' | 'json' | 'copy-ips'),
             }}
           >
-            <Button disabled={data.length === 0}>
+            <Button disabled={data.length === 0} loading={exporting}>
               {selectedKeys.length > 0 ? `批量导出 (${selectedKeys.length})` : '批量导出'}
             </Button>
           </Dropdown>
