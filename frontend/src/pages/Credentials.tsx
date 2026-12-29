@@ -14,9 +14,10 @@ import {
   Typography,
   message,
 } from 'antd'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import api, { CredentialItem, CredentialOut, RegionItem, getErrorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
+import PageHeading from '../components/PageHeading'
 import dayjs from 'dayjs'
 
 function tierColor(tier?: string | null): string {
@@ -57,40 +58,57 @@ export default function CredentialsPage() {
   const [regionItems, setRegionItems] = useState<RegionItem[]>([])
   const [regionLoading, setRegionLoading] = useState(false)
   const [togglingRegion, setTogglingRegion] = useState<string | null>(null)
+  const regionRequest = useRef<AbortController>()
+  const activeCredential = useRef<number | null>(null)
   const [form] = Form.useForm()
 
   const loadRegions = async (credId: number, refresh = true) => {
+    if (activeCredential.current !== credId) return
+    regionRequest.current?.abort()
+    const request = new AbortController()
+    regionRequest.current = request
     setRegionLoading(true)
     try {
       const res = await api.get<RegionItem[]>('/catalog/regions', {
         params: { credential_id: credId, include_disabled: true, refresh },
+        signal: request.signal,
       })
-      setRegionItems(res.data || [])
+      if (!request.signal.aborted) setRegionItems(res.data || [])
     } catch (err) {
-      message.error(getErrorMessage(err))
+      if (!request.signal.aborted) {
+        setRegionItems([])
+        message.error(getErrorMessage(err))
+      }
     } finally {
-      setRegionLoading(false)
+      if (!request.signal.aborted) setRegionLoading(false)
     }
   }
 
   const openRegionModal = (cred: CredentialItem) => {
+    activeCredential.current = cred.id
     setRegionModalCred(cred)
     setRegionItems([])
     void loadRegions(cred.id, true)
   }
 
-  const toggleRegion = async (region: string, enable: boolean) => {
-    if (!regionModalCred) return
+  const closeRegionModal = () => {
+    regionRequest.current?.abort()
+    activeCredential.current = null
+    setRegionModalCred(null)
+  }
+
+  const toggleRegion = async (credId: number | undefined, region: string, enable: boolean) => {
+    if (credId == null || activeCredential.current !== credId || regionLoading || togglingRegion) return
     setTogglingRegion(region)
     try {
       const action = enable ? 'enable' : 'disable'
       const res = await api.post<{ message: string }>(
         `/catalog/regions/${encodeURIComponent(region)}/${action}`,
         null,
-        { params: { credential_id: regionModalCred.id } },
+        { params: { credential_id: credId } },
       )
       message.success(res.data.message || (enable ? `已提交启用 ${region}` : `已提交停用 ${region}`))
-      await loadRegions(regionModalCred.id, true)
+      await loadRegions(credId, true)
     } catch (err) {
       message.error(getErrorMessage(err))
     } finally {
@@ -112,6 +130,10 @@ export default function CredentialsPage() {
 
   useEffect(() => {
     void load()
+    return () => {
+      regionRequest.current?.abort()
+      activeCredential.current = null
+    }
   }, [])
 
   const refreshQuota = async (id: number) => {
@@ -132,29 +154,22 @@ export default function CredentialsPage() {
   }
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
-      <Typography.Title level={3} style={{ margin: 0 }}>
-        AWS 凭证
-      </Typography.Title>
+    <div className="page-stack">
+      <PageHeading title="AWS 凭证" />
 
-      <Alert
-        type="info"
-        showIcon
-        message="支持绑定多组 AWS Access Key。可检测每组账号的 Lightsail 配额（Service Quotas：Instances = 每 Region 最大 vCPU，社区常称 5V / 8V / 32V）。"
-        description="配额按 Region 生效；默认查询 us-east-1。部分新号在 Service Quotas 中可能显示 Not available，需通过账单/支持工单提额。添加或「校验」时会自动刷新配额。"
-      />
-
-      <Card title={`已绑定（${items.length}）`} loading={loading}>
+      <Card title={`已绑定 ${items.length} 组`} loading={loading}>
         <Table
           rowKey="id"
+          size="small"
           dataSource={items}
           pagination={false}
+          scroll={{ x: 760 }}
           columns={[
             {
-              title: '备注',
+              title: '凭证名称',
               dataIndex: 'account_label',
               render: (v, row) => (
-                <Space>
+                <Space size={6} wrap>
                   {v || `凭证 #${row.id}`}
                   {row.is_default ? <Tag color="blue">默认</Tag> : null}
                 </Space>
@@ -174,8 +189,8 @@ export default function CredentialsPage() {
                   const remain =
                     row.remaining_vcpu != null ? `剩余约 ${row.remaining_vcpu} vCPU` : null
                   const tip = [
-                    row.quota_region ? `查询 Region: ${row.quota_region}` : null,
-                    row.vcpu_quota != null ? `Instances 配额: ${row.vcpu_quota} vCPU/Region` : null,
+                    row.quota_region ? `区域 ${row.quota_region}` : null,
+                    row.vcpu_quota != null ? `vCPU 配额 ${row.vcpu_quota}` : null,
                     row.static_ip_quota != null ? `静态 IP 配额: ${row.static_ip_quota}` : null,
                     used,
                     remain,
@@ -217,7 +232,7 @@ export default function CredentialsPage() {
             {
               title: '操作',
               render: (_, row) => (
-                <Space wrap>
+                <Space size={6} wrap>
                   {!row.is_default && (
                     <Button
                       size="small"
@@ -251,8 +266,6 @@ export default function CredentialsPage() {
                   </Button>
                   <Button
                     size="small"
-                    type="primary"
-                    ghost
                     loading={quotaLoadingId === row.id}
                     onClick={() => void refreshQuota(row.id)}
                   >
@@ -286,7 +299,7 @@ export default function CredentialsPage() {
         />
       </Card>
 
-      <Card title="添加一组 AWS 凭证" style={{ maxWidth: 720 }}>
+      <Card title="添加凭证" style={{ maxWidth: 720 }}>
         <Form
           form={form}
           layout="vertical"
@@ -323,19 +336,18 @@ export default function CredentialsPage() {
           >
             <Input.Password placeholder="密钥" autoComplete="new-password" />
           </Form.Item>
-          <Form.Item name="account_label" label="备注名">
-            <Input placeholder="例如：主账号 / 美国小号 / 测试号" />
+          <Form.Item name="account_label" label="凭证名称">
+            <Input placeholder="例如生产账号" />
           </Form.Item>
           <Form.Item
             name="is_default"
             label="设为默认凭证"
             valuePropName="checked"
-            extra="未指定凭证时的操作与 catalog 将使用默认凭证。"
           >
             <Switch />
           </Form.Item>
           <Button type="primary" htmlType="submit" loading={saving}>
-            添加并校验（含配额检测）
+            添加并校验
           </Button>
         </Form>
       </Card>
@@ -343,7 +355,7 @@ export default function CredentialsPage() {
       <Modal
         title={`AWS 区域管理 — ${regionModalCred?.account_label || (regionModalCred ? `凭证 #${regionModalCred.id}` : '')}`}
         open={Boolean(regionModalCred)}
-        onCancel={() => setRegionModalCred(null)}
+        onCancel={closeRegionModal}
         width={720}
         footer={[
           <Button
@@ -353,7 +365,7 @@ export default function CredentialsPage() {
           >
             刷新状态
           </Button>,
-          <Button key="close" type="primary" onClick={() => setRegionModalCred(null)}>
+          <Button key="close" type="primary" onClick={closeRegionModal}>
             关闭
           </Button>,
         ]}
@@ -362,7 +374,7 @@ export default function CredentialsPage() {
           type="info"
           showIcon
           style={{ marginBottom: 12 }}
-          message="实例扫描与开机列表默认仅包含「默认启用」和「已启用」的 Lightsail 区域；未启用的 Opt-in 区域可在此手动启用或停用（AWS 后台生效通常需几分钟）。"
+          message="仅扫描已启用的区域。变更通常需几分钟生效。"
         />
         <Table
           rowKey="name"
@@ -370,7 +382,7 @@ export default function CredentialsPage() {
           loading={regionLoading}
           dataSource={regionItems}
           pagination={false}
-          scroll={{ y: 420 }}
+          scroll={{ x: 520, y: 420 }}
           columns={[
             { title: '区域代码', dataIndex: 'name', width: 160 },
             { title: '名称', dataIndex: 'display_name' },
@@ -398,8 +410,9 @@ export default function CredentialsPage() {
                     <Button
                       size="small"
                       type="primary"
+                      disabled={regionLoading || Boolean(togglingRegion)}
                       loading={togglingRegion === row.name}
-                      onClick={() => void toggleRegion(row.name, true)}
+                      onClick={() => void toggleRegion(regionModalCred?.id, row.name, true)}
                     >
                       启用
                     </Button>
@@ -408,11 +421,11 @@ export default function CredentialsPage() {
                 if (row.opt_in_status === 'ENABLED') {
                   return (
                     <Popconfirm
-                      title={`确认停用区域 ${row.name}？`}
+                      title={`停用 ${regionModalCred?.account_label || '凭证'} #${regionModalCred?.id} 的 ${row.name}？`}
                       description="请确保该区域已无运行中的 AWS 资源。"
-                      onConfirm={() => void toggleRegion(row.name, false)}
+                      onConfirm={() => void toggleRegion(regionModalCred?.id, row.name, false)}
                     >
-                      <Button size="small" danger loading={togglingRegion === row.name}>
+                      <Button size="small" danger disabled={regionLoading || Boolean(togglingRegion)} loading={togglingRegion === row.name}>
                         停用
                       </Button>
                     </Popconfirm>
@@ -424,6 +437,6 @@ export default function CredentialsPage() {
           ]}
         />
       </Modal>
-    </Space>
+    </div>
   )
 }

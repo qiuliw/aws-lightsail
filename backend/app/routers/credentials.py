@@ -5,7 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.deps import get_current_user
-from app.models import AwsCredential, OperationLog, User
+from app.models import AwsCredential, InstanceSetting, OperationLog, TrafficUsage, User
 from app.schemas import (
     CredentialCreate,
     CredentialItem,
@@ -15,8 +15,32 @@ from app.schemas import (
 )
 from app.security import decrypt_secret, encrypt_secret, mask_access_key
 from app.services import lightsail as ls
+from app.services.aws_identity import get_aws_account_id
 
 router = APIRouter(prefix="/credentials", tags=["credentials"])
+
+
+def _validate_binding(ak: str, sk: str, existing: AwsCredential | None = None) -> str:
+    if existing is not None and not existing.aws_account_id:
+        try:
+            existing_account = get_aws_account_id(
+                decrypt_secret(existing.access_key_id_enc), decrypt_secret(existing.secret_access_key_enc)
+            )
+        except (ls.LightsailError, RuntimeError) as exc:
+            raise HTTPException(
+                status_code=409, detail="无法确认原凭证所属账户，请添加新凭证"
+            ) from exc
+    else:
+        existing_account = existing.aws_account_id if existing else None
+
+    try:
+        account_id = get_aws_account_id(ak, sk)
+        if existing_account is not None and account_id != existing_account:
+            raise HTTPException(status_code=409, detail="请选择同一 AWS 账户的密钥，或添加新凭证")
+        ls.validate_credentials(ak, sk)
+    except ls.LightsailError as exc:
+        raise HTTPException(status_code=400, detail=exc.message) from exc
+    return account_id
 
 
 def _remaining_vcpu(cred: AwsCredential) -> float | None:
@@ -105,10 +129,7 @@ def create_credential(
 ) -> CredentialOut:
     ak = body.access_key_id.strip()
     sk = body.secret_access_key.strip()
-    try:
-        ls.validate_credentials(ak, sk)
-    except ls.LightsailError as exc:
-        raise HTTPException(status_code=400, detail=f"AWS 凭证校验失败: {exc.message}")
+    account_id = _validate_binding(ak, sk)
 
     now = datetime.now(timezone.utc)
     make_default = body.is_default or not user.credentials
@@ -119,6 +140,7 @@ def create_credential(
         user_id=user.id,
         access_key_id_enc=encrypt_secret(ak),
         secret_access_key_enc=encrypt_secret(sk),
+        aws_account_id=account_id,
         account_label=body.account_label,
         is_default=make_default,
         last_validated_at=now,
@@ -162,10 +184,7 @@ def update_credential(
             old_ak, old_sk = "", ""
         ak = (body.access_key_id or old_ak).strip()
         sk = (body.secret_access_key or old_sk).strip()
-        try:
-            ls.validate_credentials(ak, sk)
-        except ls.LightsailError as exc:
-            raise HTTPException(status_code=400, detail=f"AWS 凭证校验失败: {exc.message}")
+        cred.aws_account_id = _validate_binding(ak, sk, cred)
         if body.access_key_id:
             cred.access_key_id_enc = encrypt_secret(body.access_key_id.strip())
         if body.secret_access_key:
@@ -236,11 +255,9 @@ def validate_one(
     try:
         ak = decrypt_secret(cred.access_key_id_enc)
         sk = decrypt_secret(cred.secret_access_key_enc)
-        ls.validate_credentials(ak, sk)
-    except ls.LightsailError as exc:
-        raise HTTPException(status_code=400, detail=f"校验失败: {exc.message}")
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(status_code=400, detail="无法读取 AWS 凭证") from exc
+    cred.aws_account_id = _validate_binding(ak, sk, cred if cred.aws_account_id else None)
     cred.last_validated_at = datetime.now(timezone.utc)
     _apply_quota_to_cred(cred, ak, sk)
     db.add(cred)
@@ -332,6 +349,25 @@ def delete_credential(
     if not cred:
         raise HTTPException(status_code=404, detail="凭证不存在")
     was_default = cred.is_default
+    if cred.aws_account_id is not None:
+        alternate = (
+            db.query(AwsCredential)
+            .filter(
+                AwsCredential.user_id == user.id,
+                AwsCredential.aws_account_id == cred.aws_account_id,
+                AwsCredential.id != cred.id,
+            )
+            .order_by(AwsCredential.is_default.desc(), AwsCredential.id)
+            .first()
+        )
+        if alternate is not None:
+            for stored_model in (InstanceSetting, TrafficUsage):
+                db.query(stored_model).filter(
+                    stored_model.user_id == user.id,
+                    stored_model.credential_id == cred.id,
+                    stored_model.instance_arn.is_not(None),
+                ).update({stored_model.credential_id: alternate.id}, synchronize_session="fetch")
+            db.expire(cred, ["instance_settings", "traffic_usages"])
     db.delete(cred)
     db.flush()
     if was_default:
@@ -366,18 +402,15 @@ def put_compat(
     """兼容：若无凭证则新增；若有默认凭证则更新默认那一组。"""
     ak = body.access_key_id.strip()
     sk = body.secret_access_key.strip()
-    try:
-        ls.validate_credentials(ak, sk)
-    except ls.LightsailError as exc:
-        raise HTTPException(status_code=400, detail=f"AWS 凭证校验失败: {exc.message}")
-
-    now = datetime.now(timezone.utc)
     default = user.default_credential
+    account_id = _validate_binding(ak, sk, default)
+    now = datetime.now(timezone.utc)
     if default is None:
         cred = AwsCredential(
             user_id=user.id,
             access_key_id_enc=encrypt_secret(ak),
             secret_access_key_enc=encrypt_secret(sk),
+            aws_account_id=account_id,
             account_label=body.account_label,
             is_default=True,
             last_validated_at=now,
@@ -388,6 +421,7 @@ def put_compat(
     else:
         default.access_key_id_enc = encrypt_secret(ak)
         default.secret_access_key_enc = encrypt_secret(sk)
+        default.aws_account_id = account_id
         if body.account_label is not None:
             default.account_label = body.account_label
         default.last_validated_at = now

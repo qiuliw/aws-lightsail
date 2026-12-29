@@ -34,40 +34,36 @@ export default function AppLayout() {
 
   return (
     <Layout style={{ minHeight: '100vh' }}>
-      <Sider breakpoint="lg" collapsedWidth={64} theme="dark">
-        <div style={{ color: '#fff', padding: '16px', fontWeight: 700, fontSize: 16 }}>
-          Lightsail
-        </div>
+      <Sider width={184} breakpoint="lg" collapsedWidth={64} theme="dark">
+        <div className="app-brand">Lightsail</div>
         <Menu theme="dark" mode="inline" selectedKeys={[selected === '/' ? '/' : selected]} items={items} />
       </Sider>
       <Layout>
         <Header
+          className="app-header"
           style={{
             background: themeToken.colorBgContainer,
-            display: 'flex',
-            justifyContent: 'space-between',
-            alignItems: 'center',
-            padding: '0 24px',
             borderBottom: `1px solid ${themeToken.colorBorderSecondary}`,
           }}
         >
-          <Typography.Text type="secondary">AWS Lightsail 管理平台</Typography.Text>
-          <div style={{ display: 'flex', gap: 16, alignItems: 'center' }}>
-            <Typography.Text>
+          <div className="app-account">
+            <Typography.Text ellipsis>
               {user?.username}
               {user?.is_admin ? '（管理员）' : ''}
             </Typography.Text>
-            <a
+            <button
+              type="button"
+              className="app-logout"
               onClick={() => {
                 logout()
                 navigate('/login')
               }}
             >
               <LogoutOutlined /> 退出
-            </a>
+            </button>
           </div>
         </Header>
-        <Content style={{ margin: 24 }}>
+        <Content className="app-content">
           <Outlet />
         </Content>
       </Layout>

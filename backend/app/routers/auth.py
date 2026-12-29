@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -5,7 +7,7 @@ from app.database import get_db
 from app.deps import get_current_user
 from app.models import User
 from app.schemas import ChangePasswordRequest, LoginRequest, TokenResponse, UserOut
-from app.security import create_access_token, hash_password, verify_password
+from app.security import create_access_token, hash_password, validate_admin_password, verify_password
 
 router = APIRouter(prefix="/auth", tags=["auth"])
 
@@ -28,7 +30,7 @@ def login(body: LoginRequest, db: Session = Depends(get_db)) -> TokenResponse:
     user = db.query(User).filter(User.username == body.username).first()
     if not user or not verify_password(body.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="用户名或密码错误")
-    token = create_access_token(user.username, extra={"uid": user.id, "adm": user.is_admin})
+    token = create_access_token(user.id, user.auth_id)
     return TokenResponse(access_token=token, user=_user_out(user))
 
 
@@ -45,7 +47,13 @@ def change_password(
 ) -> dict:
     if not verify_password(body.old_password, user.password_hash):
         raise HTTPException(status_code=400, detail="原密码不正确")
-    user.password_hash = hash_password(body.new_password)
+    try:
+        if user.is_admin:
+            validate_admin_password(body.new_password)
+        user.password_hash = hash_password(body.new_password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    user.auth_id = uuid4().hex
     db.add(user)
     db.commit()
     return {"message": "密码已修改"}

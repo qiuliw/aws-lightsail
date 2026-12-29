@@ -1,8 +1,14 @@
-import { Alert, Button, Card, Col, Row, Space, Table, Tag, Typography, message, Statistic, Select } from 'antd'
+import { Alert, Button, Card, Col, Flex, Row, Table, Tag, Typography, message, Statistic, Select } from 'antd'
 import { useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import api, { CredentialItem, CredentialOut, TrafficSummary, getErrorMessage } from '../api/client'
 import { useAuth } from '../auth/AuthContext'
+import PageHeading from '../components/PageHeading'
+
+interface TrafficSyncResult {
+  message: string
+  errors: string[]
+}
 
 export default function TrafficPage() {
   const { user } = useAuth()
@@ -11,183 +17,221 @@ export default function TrafficPage() {
   const [filterCred, setFilterCred] = useState<number | 'all'>('all')
   const [loading, setLoading] = useState(false)
   const [syncing, setSyncing] = useState(false)
-
-  const load = async () => {
-    setLoading(true)
-    try {
-      const params = filterCred === 'all' ? {} : { credential_id: filterCred }
-      const res = await api.get<TrafficSummary>('/traffic/summary', { params })
-      setData(res.data)
-    } catch (err) {
-      message.error(getErrorMessage(err))
-    } finally {
-      setLoading(false)
-    }
-  }
+  const [refresh, setRefresh] = useState(0)
+  const [syncResult, setSyncResult] = useState<TrafficSyncResult | null>(null)
 
   useEffect(() => {
-    if (user?.has_credentials) {
-      void (async () => {
-        try {
-          const res = await api.get<CredentialOut>('/credentials')
-          setCreds(res.data.items || [])
-        } catch {
-          /* ignore */
-        }
-      })()
-      void load()
-    }
-  }, [user?.has_credentials, filterCred])
+    if (!user?.has_credentials) return
+    const controller = new AbortController()
+    void api.get<CredentialOut>('/credentials', { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setCreds(res.data.items || [])
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) message.error(getErrorMessage(err, '无法加载凭证'))
+      })
+    return () => controller.abort()
+  }, [user?.has_credentials])
+
+  useEffect(() => {
+    if (!user?.has_credentials) return
+    const controller = new AbortController()
+    const params = filterCred === 'all' ? {} : { credential_id: filterCred }
+    setLoading(true)
+    void api.get<TrafficSummary>('/traffic/summary', { params, signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setData(res.data)
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) message.error(getErrorMessage(err, '无法加载流量'))
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setLoading(false)
+      })
+    return () => controller.abort()
+  }, [user?.has_credentials, filterCred, refresh])
 
   if (!user?.has_credentials) {
     return (
-      <Alert
-        type="info"
-        showIcon
-        message="请先绑定 AWS 凭证"
-        description={<Link to="/credentials">前往绑定</Link>}
-      />
+      <div className="page-stack">
+        <PageHeading title="流量监控" />
+        <Alert
+          type="info"
+          showIcon
+          message="请先绑定 AWS 凭证"
+          description={<Link to="/credentials">绑定凭证</Link>}
+        />
+      </div>
     )
   }
 
-  const totalAll = (data?.by_region || []).reduce((s, r) => s + r.total_gb, 0)
-  const autoStopCount = (data?.instances || []).filter((i) => i.over_limit && i.auto_stop_on_limit).length
+  const totalGb = (data?.by_region || []).reduce((sum, region) => sum + region.total_gb, 0)
+  const overLimitCount = (data?.instances || []).filter((instance) => instance.over_limit).length
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 12 }}>
-        <Typography.Title level={3} style={{ margin: 0 }}>
-          流量监控
-        </Typography.Title>
-        <Space wrap>
-          <Select
-            style={{ minWidth: 200 }}
-            value={filterCred}
-            onChange={setFilterCred}
-            options={[
-              { value: 'all', label: '全部凭证' },
-              ...creds.map((c) => ({
-                value: c.id,
-                label: `${c.account_label || '凭证'} #${c.id}`,
-              })),
-            ]}
-          />
-          <Button
-            type="primary"
-            loading={syncing}
-            onClick={async () => {
-              setSyncing(true)
-              try {
-                const res = await api.post('/traffic/sync')
-                message.success(res.data.message || '同步完成')
-                await load()
-              } catch (err) {
-                message.error(getErrorMessage(err))
-              } finally {
-                setSyncing(false)
-              }
-            }}
-          >
-            立即同步
-          </Button>
-          <Button onClick={() => void load()} loading={loading}>
-            刷新
-          </Button>
-        </Space>
-      </div>
-
-      <Alert
-        type="warning"
-        showIcon
-        message={data?.note || '流量基于 Lightsail 指标估算，与账单可能存在差异'}
+    <div className="page-stack">
+      <PageHeading
+        title="流量监控"
         description={
+          <Typography.Text type="secondary">
+            {data?.year_month ? `${data.year_month}（UTC）。` : ''}
+            流量为估算值。同步时可能触发已启用的超限关机。
+          </Typography.Text>
+        }
+        actions={
           <>
-            统计月份（UTC）：{data?.year_month || '-'}。默认仅告警；仅当实例勾选「超限自动关机」时才会 stop。
-            {autoStopCount > 0 ? ` 当前有 ${autoStopCount} 台超限且已开启自动关机。` : ''}
+            <Select
+              style={{ width: 132 }}
+              value={filterCred}
+              aria-label="AWS 凭证"
+              disabled={syncing}
+              onChange={(value) => {
+                setFilterCred(value)
+                setData(null)
+                setSyncResult(null)
+              }}
+              options={[
+                { value: 'all', label: '全部凭证' },
+                ...creds.map((c) => ({
+                  value: c.id,
+                  label: `${c.account_label || '凭证'} #${c.id}`,
+                })),
+              ]}
+            />
+            <Flex gap={8}>
+              <Button onClick={() => setRefresh((current) => current + 1)} loading={loading}>
+                刷新
+              </Button>
+              <Button
+                type="primary"
+                loading={syncing}
+                onClick={async () => {
+                  setSyncing(true)
+                  setSyncResult(null)
+                  try {
+                    const params = filterCred === 'all' ? {} : { credential_id: filterCred }
+                    const res = await api.post<TrafficSyncResult>('/traffic/sync', null, {
+                      params,
+                      timeout: 600000,
+                    })
+                    if (res.data.errors?.length) {
+                      setSyncResult(res.data)
+                    } else {
+                      message.success(res.data.message || '同步完成')
+                    }
+                    setRefresh((current) => current + 1)
+                  } catch (err) {
+                    message.error(getErrorMessage(err))
+                  } finally {
+                    setSyncing(false)
+                  }
+                }}
+              >
+                同步流量
+              </Button>
+            </Flex>
           </>
         }
       />
 
-      <Row gutter={[16, 16]}>
+      {syncResult && (
+        <Alert
+          type="warning"
+          showIcon
+          closable
+          onClose={() => setSyncResult(null)}
+          message={syncResult.message}
+          description={
+            <ul style={{ margin: 0, paddingInlineStart: 20 }}>
+              {syncResult.errors.map((error, index) => <li key={index}>{error}</li>)}
+            </ul>
+          }
+        />
+      )}
+
+      <Row gutter={[12, 12]}>
         <Col xs={24} sm={8}>
-          <Card>
-            <Statistic title="全部地区总流量" value={Number(totalAll.toFixed(2))} suffix="GB" />
+          <Card size="small">
+            <Statistic title="总流量" value={Number(totalGb.toFixed(2))} suffix="GB" />
           </Card>
         </Col>
         <Col xs={24} sm={8}>
-          <Card>
-            <Statistic title="实例数（有记录）" value={data?.instances.length || 0} />
+          <Card size="small">
+            <Statistic title="已采集" value={data?.instances.length || 0} suffix="台" />
           </Card>
         </Col>
         <Col xs={24} sm={8}>
-          <Card>
+          <Card size="small">
             <Statistic
               title="超限实例"
-              value={(data?.instances || []).filter((i) => i.over_limit).length}
-              valueStyle={{
-                color: (data?.instances || []).some((i) => i.over_limit) ? '#cf1322' : undefined,
-              }}
+              value={overLimitCount}
+              valueStyle={{ color: overLimitCount ? '#cf1322' : undefined }}
             />
           </Card>
         </Col>
       </Row>
 
-      <Card title="按地区汇总（同区多机相加）">
+      <Card size="small" title="地区汇总">
         <Table
+          size="small"
           rowKey="region"
           loading={loading}
           dataSource={data?.by_region || []}
           pagination={false}
+          locale={{ emptyText: '暂无流量记录' }}
           columns={[
             { title: '地区', dataIndex: 'region' },
-            { title: '实例数', dataIndex: 'instance_count', width: 100 },
-            {
-              title: '总流量 (GB)',
-              dataIndex: 'total_gb',
-              render: (v: number) => <b>{v}</b>,
-            },
+            { title: '实例数', dataIndex: 'instance_count', align: 'right' },
+            { title: '总流量（GB）', dataIndex: 'total_gb', align: 'right' },
           ]}
         />
       </Card>
 
-      <Card title="按实例明细">
+      <Card size="small" title="实例明细">
         <Table
-          rowKey={(r) => `${r.credential_id}/${r.region}/${r.name}`}
+          size="small"
+          rowKey={(r) => r.arn || `${r.credential_id}/${r.region}/${r.name}`}
           loading={loading}
           dataSource={data?.instances || []}
+          locale={{ emptyText: '暂无流量记录' }}
+          pagination={{ hideOnSinglePage: true }}
+          scroll={{ x: 940 }}
           columns={[
+            { title: '实例', dataIndex: 'name' },
             {
-              title: '账号',
+              title: '凭证',
               width: 120,
-              render: (_, r) => r.account_label || (r.credential_id ? `#${r.credential_id}` : '-'),
+              render: (_, row) => row.account_label || (row.credential_id ? `#${row.credential_id}` : '—'),
             },
             { title: '地区', dataIndex: 'region', width: 130 },
-            { title: '实例', dataIndex: 'name' },
-            { title: '入站 GB', dataIndex: 'in_gb', width: 90 },
-            { title: '出站 GB', dataIndex: 'out_gb', width: 90 },
-            { title: '合计 GB', dataIndex: 'total_gb', width: 90 },
+            { title: '入站（GB）', dataIndex: 'in_gb', width: 90, align: 'right' },
+            { title: '出站（GB）', dataIndex: 'out_gb', width: 90, align: 'right' },
+            { title: '合计（GB）', dataIndex: 'total_gb', width: 90, align: 'right' },
             {
-              title: '限额 GB',
+              title: '限额（GB）',
               dataIndex: 'limit_gb',
               width: 90,
-              render: (v) => (v == null ? '-' : v),
+              align: 'right',
+              render: (value) => value ?? '—',
             },
             {
-              title: '超限',
+              title: '限额状态',
               dataIndex: 'over_limit',
-              width: 80,
-              render: (v: boolean) =>
-                v ? <Tag color="red">超限</Tag> : <Tag color="green">正常</Tag>,
+              width: 90,
+              render: (over: boolean, row) => {
+                if (over) return <Tag color="red">超限</Tag>
+                return row.limit_gb == null ? '—' : '正常'
+              },
             },
             {
               title: '自动关机',
               dataIndex: 'auto_stop_on_limit',
               width: 90,
-              render: (v: boolean) => (v ? <Tag color="orange">开</Tag> : <Tag>关</Tag>),
+              render: (enabled: boolean) => enabled ? '开启' : '关闭',
             },
           ]}
         />
       </Card>
-    </Space>
+    </div>
   )
 }

@@ -88,15 +88,20 @@ export interface InstanceTraffic {
   year_month?: string | null
 }
 
+export interface InstanceTag {
+  key: string
+  value: string
+}
+
 export interface Instance {
   name: string
   region: string
+  arn?: string | null
   availability_zone?: string | null
   state: string
   public_ip?: string | null
   private_ip?: string | null
   username?: string | null
-  password?: string | null
   ssh_key_name?: string | null
   blueprint_id?: string | null
   blueprint_name?: string | null
@@ -110,6 +115,7 @@ export interface Instance {
   note?: string | null
   credential_id?: number | null
   account_label?: string | null
+  tags?: InstanceTag[]
 }
 
 export interface TrafficSummary {
@@ -117,6 +123,7 @@ export interface TrafficSummary {
   instances: {
     region: string
     name: string
+    arn?: string | null
     credential_id?: number | null
     account_label?: string | null
     in_gb: number

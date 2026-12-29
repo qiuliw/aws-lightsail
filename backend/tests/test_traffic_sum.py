@@ -35,6 +35,7 @@ def test_region_traffic_sum():
                 credential_id=cred.id,
                 region="ap-northeast-1",
                 instance_name=name,
+                instance_arn=f"arn:aws:lightsail:ap-northeast-1:123456789012:Instance/{name}",
                 year_month="2099-01",
                 network_in_bytes=gb // 2,
                 network_out_bytes=gb // 2,

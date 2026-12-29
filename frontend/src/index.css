@@ -17,3 +17,158 @@ a {
 * {
   box-sizing: border-box;
 }
+
+.app-brand {
+  padding: 16px;
+  color: #fff;
+  font-size: 16px;
+  font-weight: 700;
+}
+
+.ant-layout-sider-collapsed .app-brand {
+  padding-inline: 4px;
+  font-size: 12px;
+  text-align: center;
+}
+
+.ant-layout .app-header {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: auto;
+  min-height: 56px;
+  padding: 8px 24px;
+  line-height: 1.5;
+}
+
+.app-account {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+}
+
+.app-logout {
+  padding: 4px;
+  border: 0;
+  background: none;
+  color: #1677ff;
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.app-content {
+  min-width: 0;
+  margin: 24px;
+}
+
+.page-stack {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+.page-heading,
+.page-heading-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.page-heading {
+  justify-content: space-between;
+  min-height: 36px;
+}
+
+.page-heading-copy {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.page-heading-copy h3.ant-typography {
+  margin: 0;
+}
+
+.instance-name {
+  overflow-wrap: anywhere;
+}
+
+.instance-table-filters,
+.instance-table-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.instance-table-filters > .ant-input-affix-wrapper {
+  flex: 1 1 260px;
+  max-width: 440px;
+}
+
+.instance-table-filters > .ant-select {
+  flex: 0 1 144px;
+  min-width: 112px;
+}
+
+.instance-table-actions {
+  justify-content: space-between;
+  margin: 14px 0;
+}
+
+.instance-tag {
+  display: block;
+  max-width: 165px;
+  margin-inline-end: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.instance-limit {
+  color: rgba(0, 0, 0, 0.65);
+  font-size: 12px;
+}
+
+.instance-auto-stop {
+  color: #865400;
+}
+
+.instance-region {
+  white-space: nowrap;
+}
+
+.instance-targets {
+  margin: 8px 0 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 767px) {
+  .instance-region {
+    display: block;
+  }
+}
+
+@media (max-width: 575px) {
+  .ant-layout .app-header {
+    padding-inline: 12px;
+  }
+
+  .app-content {
+    margin: 12px;
+  }
+
+  .instance-table-card > .ant-card-body {
+    padding: 12px;
+  }
+
+  .instance-table-card .ant-table-cell {
+    padding-inline: 6px;
+  }
+
+  .instance-table-filters > .ant-select {
+    flex: 1 1 104px;
+  }
+}

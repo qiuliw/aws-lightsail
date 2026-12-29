@@ -1,3 +1,5 @@
+from uuid import uuid4
+
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
@@ -5,7 +7,7 @@ from app.database import get_db
 from app.deps import get_current_admin
 from app.models import User
 from app.schemas import UserCreate, UserOut, UserUpdate
-from app.security import hash_password
+from app.security import hash_password, validate_admin_password
 
 router = APIRouter(prefix="/users", tags=["users"])
 
@@ -41,9 +43,15 @@ def create_user(
     exists = db.query(User).filter(User.username == body.username).first()
     if exists:
         raise HTTPException(status_code=400, detail="用户名已存在")
+    try:
+        if body.is_admin:
+            validate_admin_password(body.password)
+        password_hash = hash_password(body.password)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     user = User(
         username=body.username,
-        password_hash=hash_password(body.password),
+        password_hash=password_hash,
         is_admin=body.is_admin,
         monthly_limit_gb=body.monthly_limit_gb,
         auto_stop_on_limit_default=bool(body.auto_stop_on_limit_default),
@@ -64,10 +72,19 @@ def update_user(
     user = db.query(User).filter(User.id == user_id).first()
     if not user:
         raise HTTPException(status_code=404, detail="用户不存在")
+    admin = user.is_admin if body.is_admin is None else body.is_admin
+    if admin and not user.is_admin and body.password is None:
+        raise HTTPException(status_code=400, detail="授予管理员权限时需要设置新密码")
     if body.password is not None:
-        user.password_hash = hash_password(body.password)
-    if body.is_admin is not None:
-        user.is_admin = body.is_admin
+        try:
+            if admin:
+                validate_admin_password(body.password)
+            user.password_hash = hash_password(body.password)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if body.password is not None or admin != user.is_admin:
+        user.auth_id = uuid4().hex
+    user.is_admin = admin
     if "monthly_limit_gb" in body.model_fields_set:
         user.monthly_limit_gb = body.monthly_limit_gb
     if "auto_stop_on_limit_default" in body.model_fields_set and body.auto_stop_on_limit_default is not None:

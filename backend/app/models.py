@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
@@ -25,6 +26,7 @@ class User(Base):
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, index=True)
     username: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    auth_id: Mapped[str] = mapped_column(String(32), unique=True, index=True, default=lambda: uuid4().hex)
     password_hash: Mapped[str] = mapped_column(String(255), nullable=False)
     is_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     monthly_limit_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -61,6 +63,7 @@ class User(Base):
 
 class AwsCredential(Base):
     __tablename__ = "aws_credentials"
+    __table_args__ = {"sqlite_autoincrement": True}
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(
@@ -68,6 +71,7 @@ class AwsCredential(Base):
     )
     access_key_id_enc: Mapped[str] = mapped_column(Text, nullable=False)
     secret_access_key_enc: Mapped[str] = mapped_column(Text, nullable=False)
+    aws_account_id: Mapped[str | None] = mapped_column(String(12), nullable=True)
     account_label: Mapped[str | None] = mapped_column(String(128), nullable=True)
     is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     last_validated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -83,25 +87,28 @@ class AwsCredential(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="credentials")
-    instance_settings: Mapped[list["InstanceSetting"]] = relationship(back_populates="credential")
-    traffic_usages: Mapped[list["TrafficUsage"]] = relationship(back_populates="credential")
+    instance_settings: Mapped[list["InstanceSetting"]] = relationship(
+        back_populates="credential", cascade="all, delete", passive_deletes=True
+    )
+    traffic_usages: Mapped[list["TrafficUsage"]] = relationship(
+        back_populates="credential", cascade="all, delete", passive_deletes=True
+    )
 
 
 class InstanceSetting(Base):
     __tablename__ = "instance_settings"
     __table_args__ = (
-        UniqueConstraint(
-            "user_id", "credential_id", "region", "instance_name", name="uq_instance_setting"
-        ),
+        UniqueConstraint("user_id", "instance_arn", name="uq_instance_setting_arn"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    credential_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("aws_credentials.id", ondelete="CASCADE"), nullable=False, index=True
+    credential_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("aws_credentials.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    instance_arn: Mapped[str | None] = mapped_column(String(255), nullable=True)
     region: Mapped[str] = mapped_column(String(32), nullable=False)
     instance_name: Mapped[str] = mapped_column(String(128), nullable=False)
     monthly_limit_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -113,29 +120,23 @@ class InstanceSetting(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="instance_settings")
-    credential: Mapped[AwsCredential] = relationship(back_populates="instance_settings")
+    credential: Mapped[AwsCredential | None] = relationship(back_populates="instance_settings")
 
 
 class TrafficUsage(Base):
     __tablename__ = "traffic_usage"
     __table_args__ = (
-        UniqueConstraint(
-            "user_id",
-            "credential_id",
-            "region",
-            "instance_name",
-            "year_month",
-            name="uq_traffic_usage",
-        ),
+        UniqueConstraint("user_id", "instance_arn", "year_month", name="uq_traffic_usage_arn"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     user_id: Mapped[int] = mapped_column(
         Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
-    credential_id: Mapped[int] = mapped_column(
-        Integer, ForeignKey("aws_credentials.id", ondelete="CASCADE"), nullable=False, index=True
+    credential_id: Mapped[int | None] = mapped_column(
+        Integer, ForeignKey("aws_credentials.id", ondelete="CASCADE"), nullable=True, index=True
     )
+    instance_arn: Mapped[str | None] = mapped_column(String(255), nullable=True)
     region: Mapped[str] = mapped_column(String(32), nullable=False)
     instance_name: Mapped[str] = mapped_column(String(128), nullable=False)
     year_month: Mapped[str] = mapped_column(String(7), nullable=False)  # YYYY-MM
@@ -144,7 +145,7 @@ class TrafficUsage(Base):
     last_synced_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
     user: Mapped[User] = relationship(back_populates="traffic_usages")
-    credential: Mapped[AwsCredential] = relationship(back_populates="traffic_usages")
+    credential: Mapped[AwsCredential | None] = relationship(back_populates="traffic_usages")
 
 
 class OperationLog(Base):

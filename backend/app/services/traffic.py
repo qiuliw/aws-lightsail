@@ -6,7 +6,6 @@ from sqlalchemy.orm import Session
 
 from app.models import AwsCredential, InstanceSetting, TrafficUsage, User
 from app.security import decrypt_secret
-from app.services import lightsail as ls
 
 
 class NoCredentialsError(Exception):
@@ -51,6 +50,10 @@ def bytes_to_gb(value: int | float) -> float:
     return round(float(value) / (1024 ** 3), 2)
 
 
+def is_over_limit(total_bytes: int, limit_gb: float | None) -> bool:
+    return limit_gb is not None and limit_gb >= 0 and total_bytes > limit_gb * 1024**3
+
+
 def current_year_month(now: datetime | None = None) -> str:
     now = now or datetime.now(timezone.utc)
     return now.strftime("%Y-%m")
@@ -68,26 +71,40 @@ def effective_limit_gb(user: User, setting: InstanceSetting | None) -> float | N
 
 
 def effective_auto_stop(user: User, setting: InstanceSetting | None) -> bool:
-    if setting is not None:
-        return bool(setting.auto_stop_on_limit)
-    return bool(user.auto_stop_on_limit_default)
+    return bool(
+        setting is not None and setting.user_id == user.id
+        and setting.instance_arn and setting.auto_stop_on_limit
+    )
 
 
 def get_setting(
-    db: Session,
-    user_id: int,
-    region: str,
-    instance_name: str,
-    credential_id: int | None = None,
+    db: Session, user_id: int, instance_arn: str | None
 ) -> InstanceSetting | None:
-    q = db.query(InstanceSetting).filter(
+    if not instance_arn:
+        return None
+    return db.query(InstanceSetting).filter(
         InstanceSetting.user_id == user_id,
-        InstanceSetting.region == region,
-        InstanceSetting.instance_name == instance_name,
-    )
-    if credential_id is not None:
-        q = q.filter(InstanceSetting.credential_id == credential_id)
-    return q.first()
+        InstanceSetting.instance_arn == instance_arn,
+    ).one_or_none()
+
+
+def get_or_create_setting(
+    db: Session, user: User, credential_id: int, region: str, name: str, instance_arn: str
+) -> InstanceSetting:
+    if not instance_arn:
+        raise ValueError("实例身份无法确认")
+    setting = get_setting(db, user.id, instance_arn)
+    if setting is None:
+        setting = InstanceSetting(
+            user_id=user.id,
+            credential_id=credential_id,
+            region=region,
+            instance_name=name,
+            instance_arn=instance_arn,
+            auto_stop_on_limit=bool(user.auto_stop_on_limit_default),
+        )
+        db.add(setting)
+    return setting
 
 
 def upsert_traffic(
@@ -99,14 +116,16 @@ def upsert_traffic(
     year_month: str,
     network_in_bytes: int,
     network_out_bytes: int,
+    *,
+    instance_arn: str,
 ) -> TrafficUsage:
+    if not instance_arn:
+        raise ValueError("实例身份无法确认")
     row = (
         db.query(TrafficUsage)
         .filter(
             TrafficUsage.user_id == user_id,
-            TrafficUsage.credential_id == credential_id,
-            TrafficUsage.region == region,
-            TrafficUsage.instance_name == instance_name,
+            TrafficUsage.instance_arn == instance_arn,
             TrafficUsage.year_month == year_month,
         )
         .first()
@@ -118,6 +137,7 @@ def upsert_traffic(
             credential_id=credential_id,
             region=region,
             instance_name=instance_name,
+            instance_arn=instance_arn,
             year_month=year_month,
             network_in_bytes=network_in_bytes,
             network_out_bytes=network_out_bytes,
@@ -126,6 +146,7 @@ def upsert_traffic(
         db.add(row)
     else:
         # 全量覆盖，禁止增量累加
+        row.credential_id = credential_id
         row.network_in_bytes = network_in_bytes
         row.network_out_bytes = network_out_bytes
         row.last_synced_at = now
@@ -133,37 +154,46 @@ def upsert_traffic(
     return row
 
 
+def delete_current_traffic(db: Session, user_id: int, instance_arn: str) -> None:
+    db.query(TrafficUsage).filter_by(
+        user_id=user_id,
+        instance_arn=instance_arn,
+        year_month=current_year_month(),
+    ).delete()
+
+
 def build_traffic_summary(
     db: Session, user: User, credential_id: int | None = None
 ) -> dict:
     ym = current_year_month()
     q = db.query(TrafficUsage).filter(
-        TrafficUsage.user_id == user.id, TrafficUsage.year_month == ym
+        TrafficUsage.user_id == user.id,
+        TrafficUsage.year_month == ym,
+        TrafficUsage.instance_arn.is_not(None),
     )
     if credential_id is not None:
         q = q.filter(TrafficUsage.credential_id == credential_id)
     rows = q.all()
 
     settings = db.query(InstanceSetting).filter(InstanceSetting.user_id == user.id).all()
-    setting_map = {
-        (s.credential_id, s.region, s.instance_name): s for s in settings
-    }
+    setting_map = {s.instance_arn: s for s in settings if s.instance_arn}
     cred_label = {c.id: c.account_label for c in user.credentials}
 
     instances = []
     region_totals: dict[str, dict] = {}
 
     for r in rows:
-        setting = setting_map.get((r.credential_id, r.region, r.instance_name))
+        setting = setting_map.get(r.instance_arn)
         limit = effective_limit_gb(user, setting)
         auto_stop = effective_auto_stop(user, setting)
         total_bytes = (r.network_in_bytes or 0) + (r.network_out_bytes or 0)
         total_gb = bytes_to_gb(total_bytes)
-        over = limit is not None and total_gb > limit
+        over = is_over_limit(total_bytes, limit)
         instances.append(
             {
                 "region": r.region,
                 "name": r.instance_name,
+                "arn": r.instance_arn,
                 "credential_id": r.credential_id,
                 "account_label": cred_label.get(r.credential_id),
                 "in_gb": bytes_to_gb(r.network_in_bytes or 0),
@@ -176,12 +206,16 @@ def build_traffic_summary(
             }
         )
         bucket = region_totals.setdefault(
-            r.region, {"region": r.region, "total_gb": 0.0, "instance_count": 0}
+            r.region, {"total_bytes": 0, "instance_count": 0}
         )
-        bucket["total_gb"] = round(bucket["total_gb"] + total_gb, 2)
+        bucket["total_bytes"] += total_bytes
         bucket["instance_count"] += 1
 
-    by_region = sorted(region_totals.values(), key=lambda x: x["region"])
+    by_region = [
+        {"region": region, "total_gb": bytes_to_gb(bucket["total_bytes"]),
+         "instance_count": bucket["instance_count"]}
+        for region, bucket in sorted(region_totals.items())
+    ]
     instances.sort(key=lambda x: (x["region"], x["name"], x.get("credential_id") or 0))
     return {
         "year_month": ym,
@@ -192,23 +226,15 @@ def build_traffic_summary(
 
 
 def traffic_for_instance(
-    db: Session,
-    user: User,
-    region: str,
-    name: str,
-    credential_id: int | None = None,
-) -> dict | None:
+    db: Session, user: User, instance_arn: str | None
+) -> dict:
     ym = current_year_month()
-    q = db.query(TrafficUsage).filter(
+    row = db.query(TrafficUsage).filter(
         TrafficUsage.user_id == user.id,
-        TrafficUsage.region == region,
-        TrafficUsage.instance_name == name,
+        TrafficUsage.instance_arn == instance_arn,
         TrafficUsage.year_month == ym,
-    )
-    if credential_id is not None:
-        q = q.filter(TrafficUsage.credential_id == credential_id)
-    row = q.first()
-    setting = get_setting(db, user.id, region, name, credential_id)
+    ).one_or_none() if instance_arn else None
+    setting = get_setting(db, user.id, instance_arn)
     limit = effective_limit_gb(user, setting)
     if row is None:
         return {
@@ -226,6 +252,6 @@ def traffic_for_instance(
         "out_gb": bytes_to_gb(row.network_out_bytes or 0),
         "total_gb": total_gb,
         "limit_gb": limit,
-        "over_limit": limit is not None and total_gb > limit,
+        "over_limit": is_over_limit(total, limit),
         "year_month": ym,
     }

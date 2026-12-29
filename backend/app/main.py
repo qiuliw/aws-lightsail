@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from app.config import get_settings
 from app.database import SessionLocal, init_db
 from app.routers import auth, catalog, credentials, instances, metrics, users
-from app.seed import seed_admin
+from app.seed import seed_admin, validate_stored_secrets
 from app.services.collector import start_scheduler, stop_scheduler
 
 logging.basicConfig(
@@ -19,17 +19,21 @@ logger = logging.getLogger(__name__)
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    get_settings().validate_keys()
     init_db()
     db = SessionLocal()
     try:
+        validate_stored_secrets(db)
         seed_admin(db)
     finally:
         db.close()
     start_scheduler()
     logger.info("Lightsail Manager API 已启动")
-    yield
-    stop_scheduler()
-    logger.info("Lightsail Manager API 已停止")
+    try:
+        yield
+    finally:
+        stop_scheduler()
+        logger.info("Lightsail Manager API 已停止")
 
 
 app = FastAPI(title="Lightsail Manager", version="1.0.0", lifespan=lifespan)

@@ -9,13 +9,23 @@ import {
   Switch,
   Table,
   Tag,
-  Typography,
   message,
 } from 'antd'
 import { useEffect, useState } from 'react'
 import api, { User, getErrorMessage } from '../api/client'
+import { useAuth } from '../auth/AuthContext'
+import PageHeading from '../components/PageHeading'
+
+function passwordError(password: string | undefined, admin: boolean): string | undefined {
+  const value = password ?? ''
+  const measured = admin ? value.trim() : value
+  const minimum = admin ? 12 : 6
+  if ([...measured].length < minimum) return `密码至少 ${minimum} 个字符`
+  if (new TextEncoder().encode(value).length > 72) return '密码最多 72 个 UTF-8 字节'
+}
 
 export default function UsersPage() {
+  const { user, logout } = useAuth()
   const [users, setUsers] = useState<User[]>([])
   const [loading, setLoading] = useState(false)
   const [open, setOpen] = useState(false)
@@ -38,20 +48,22 @@ export default function UsersPage() {
   }, [])
 
   return (
-    <Space direction="vertical" size="large" style={{ width: '100%' }}>
-      <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-        <Typography.Title level={3} style={{ margin: 0 }}>
-          用户管理
-        </Typography.Title>
-        <Button type="primary" onClick={() => setOpen(true)}>
-          新建用户
-        </Button>
-      </div>
+    <div className="page-stack">
+      <PageHeading
+        title="用户管理"
+        actions={
+          <Button type="primary" onClick={() => setOpen(true)}>
+            新建用户
+          </Button>
+        }
+      />
 
       <Table
         rowKey="id"
+        size="small"
         loading={loading}
         dataSource={users}
+        scroll={{ x: 640 }}
         columns={[
           { title: 'ID', dataIndex: 'id', width: 80 },
           { title: '用户名', dataIndex: 'username' },
@@ -76,8 +88,9 @@ export default function UsersPage() {
           },
           {
             title: '操作',
+            width: 156,
             render: (_, row) => (
-              <Space>
+              <Space size={6} wrap>
                 <Button
                   size="small"
                   onClick={() => {
@@ -86,19 +99,31 @@ export default function UsersPage() {
                       title: `重置密码 - ${row.username}`,
                       content: (
                         <Input.Password
-                          placeholder="新密码（至少 6 位）"
+                          placeholder={`新密码（至少 ${row.is_admin ? 12 : 6} 个字符）`}
+                          autoComplete="new-password"
                           onChange={(e) => {
                             pwd = e.target.value
                           }}
                         />
                       ),
                       onOk: async () => {
-                        if (!pwd || pwd.length < 6) {
-                          message.error('密码至少 6 位')
-                          throw new Error('invalid')
+                        const invalid = passwordError(pwd, row.is_admin)
+                        if (invalid) {
+                          message.error(invalid)
+                          throw new Error(invalid)
                         }
-                        await api.patch(`/users/${row.id}`, { password: pwd })
-                        message.success('已重置')
+                        try {
+                          await api.patch(`/users/${row.id}`, { password: pwd })
+                          if (row.id === user?.id) {
+                            message.success('密码已更新，请重新登录')
+                            logout()
+                          } else {
+                            message.success('已重置密码')
+                          }
+                        } catch (err) {
+                          message.error(getErrorMessage(err))
+                          throw err
+                        }
                       },
                     })
                   }}
@@ -148,8 +173,20 @@ export default function UsersPage() {
           <Form.Item name="username" label="用户名" rules={[{ required: true }]}>
             <Input />
           </Form.Item>
-          <Form.Item name="password" label="密码" rules={[{ required: true, min: 6 }]}>
-            <Input.Password />
+          <Form.Item
+            name="password"
+            label="密码"
+            dependencies={['is_admin']}
+            rules={[
+              ({ getFieldValue }) => ({
+                async validator(_, value) {
+                  const invalid = passwordError(value, Boolean(getFieldValue('is_admin')))
+                  if (invalid) throw new Error(invalid)
+                },
+              }),
+            ]}
+          >
+            <Input.Password autoComplete="new-password" />
           </Form.Item>
           <Form.Item name="is_admin" label="管理员" valuePropName="checked">
             <Switch />
@@ -159,6 +196,6 @@ export default function UsersPage() {
           </Form.Item>
         </Form>
       </Modal>
-    </Space>
+    </div>
   )
 }

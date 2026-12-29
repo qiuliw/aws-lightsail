@@ -1,6 +1,8 @@
 from collections.abc import Generator
 
-from sqlalchemy import create_engine, event, inspect, text
+from sqlalchemy import MetaData, Table, create_engine, event, inspect
+from sqlalchemy.engine import Connection
+from sqlalchemy.schema import CreateIndex, CreateTable
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app.config import get_settings
@@ -41,200 +43,150 @@ def get_db() -> Generator[Session, None, None]:
         db.close()
 
 
-def _sqlite_columns(table: str) -> set[str]:
-    insp = inspect(engine)
-    if table not in insp.get_table_names():
-        return set()
-    return {c["name"] for c in insp.get_columns(table)}
+def _quote(conn: Connection, identifier: str) -> str:
+    return conn.dialect.identifier_preparer.quote(identifier)
 
 
-def _add_column_if_missing(table: str, column_def: str) -> None:
-    col_name = column_def.split()[0]
-    cols = _sqlite_columns(table)
-    if not cols or col_name in cols:
-        return
-    with engine.begin() as conn:
-        conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column_def}"))
+_DEFAULT_COLUMNS = {
+    "users": {
+        "auth_id": "lower(hex(randomblob(16)))",
+        "auto_stop_on_limit_default": "0",
+        "created_at": "CURRENT_TIMESTAMP",
+    },
+    "aws_credentials": {
+        "is_default": """old.id = (
+            SELECT min(c.id) FROM aws_credentials c WHERE c.user_id = old.user_id
+        )""",
+        "created_at": "CURRENT_TIMESTAMP",
+    },
+    "instance_settings": {"auto_stop_on_limit": "0", "created_at": "CURRENT_TIMESTAMP"},
+    "traffic_usage": {
+        "network_in_bytes": "0",
+        "network_out_bytes": "0",
+        "last_synced_at": "CURRENT_TIMESTAMP",
+    },
+}
+
+
+def _copy_expression(conn: Connection, table: Table, column: str, old_columns: set[str]) -> str:
+    if table.name in {"instance_settings", "traffic_usage"} and column == "credential_id":
+        if column in old_columns:
+            return """(
+                SELECT c.id FROM aws_credentials c
+                WHERE c.id = old.credential_id AND c.user_id = old.user_id
+            )"""
+        return """(
+            SELECT CASE WHEN count(*) = 1 THEN min(c.id) END
+            FROM aws_credentials c WHERE c.user_id = old.user_id
+        )"""
+    fallback = _DEFAULT_COLUMNS.get(table.name, {}).get(column)
+    if column in old_columns:
+        if table.name == "users" and column == "auth_id":
+            return "coalesce(nullif(old.auth_id, ''), lower(hex(randomblob(16))))"
+        source = f"old.{_quote(conn, column)}"
+        return f"coalesce({source}, {fallback})" if fallback is not None else source
+    return fallback or "NULL"
+
+
+def _rebuild_table(conn: Connection, table: Table, old_columns: set[str]) -> None:
+    metadata = MetaData()
+    for fk in table.foreign_keys:
+        if fk.column.table.name not in metadata.tables:
+            fk.column.table.to_metadata(metadata)
+    replacement = table.to_metadata(metadata, name=f"_next_{table.name}")
+    conn.execute(CreateTable(replacement))
+    old_name = _quote(conn, table.name)
+    new_name = _quote(conn, replacement.name)
+    columns = ", ".join(_quote(conn, column.name) for column in table.columns)
+    values = ", ".join(_copy_expression(conn, table, column.name, old_columns) for column in table.columns)
+
+    sequence = None
+    if table.dialect_options["sqlite"]["autoincrement"]:
+        sequence = conn.exec_driver_sql(
+            "SELECT seq FROM sqlite_sequence WHERE name = ?", (table.name,)
+        ).scalar()
+    conn.exec_driver_sql(f"INSERT INTO {new_name} ({columns}) SELECT {values} FROM {old_name} old")
+    conn.exec_driver_sql(f"DROP TABLE {old_name}")
+    conn.exec_driver_sql(f"ALTER TABLE {new_name} RENAME TO {old_name}")
+    for index in table.indexes:
+        conn.execute(CreateIndex(index))
+    if sequence is not None:
+        updated = conn.exec_driver_sql(
+            "UPDATE sqlite_sequence SET seq = max(seq, ?) WHERE name = ?", (sequence, table.name)
+        )
+        if not updated.rowcount:
+            conn.exec_driver_sql(
+                "INSERT INTO sqlite_sequence (name, seq) VALUES (?, ?)", (table.name, sequence)
+            )
+
+
+def _needs_rebuild(conn: Connection, table: Table, old_columns: set[str]) -> bool:
+    if not set(table.c.keys()).issubset(old_columns):
+        return True
+
+    existing = inspect(conn)
+    if table.name == "aws_credentials":
+        sql = conn.exec_driver_sql(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table.name,)
+        ).scalar_one()
+        return "AUTOINCREMENT" not in sql.upper() or any(
+            constraint["column_names"] == ["user_id"]
+            for constraint in existing.get_unique_constraints(table.name)
+        )
+    if table.name in {"instance_settings", "traffic_usage"}:
+        identity_columns = {"user_id", "instance_arn"}
+        if table.name == "traffic_usage":
+            identity_columns.add("year_month")
+        return not any(
+            set(constraint["column_names"]) == identity_columns
+            for constraint in existing.get_unique_constraints(table.name)
+        ) or not any(
+            key["constrained_columns"] == ["credential_id"]
+            and key["referred_table"] == "aws_credentials"
+            for key in existing.get_foreign_keys(table.name)
+        )
+    return False
 
 
 def migrate_schema() -> None:
-    """轻量 SQLite 迁移：补列；多 Key 结构变更时重建相关表（开发期可接受）。"""
-    if not settings.database_url.startswith("sqlite"):
-        return
-
-    insp = inspect(engine)
-    tables = set(insp.get_table_names())
-    if not tables:
-        return
-
-    # users 新列
-    if "users" in tables:
-        _add_column_if_missing("users", "auto_stop_on_limit_default BOOLEAN DEFAULT 0 NOT NULL")
-
-    # instance_settings 新列
-    if "instance_settings" in tables:
-        _add_column_if_missing("instance_settings", "password_enc TEXT")
-
-    # aws_credentials：若仍有 user_id 唯一约束（旧版一对一），重建为多对一
-    if "aws_credentials" in tables:
-        cols = _sqlite_columns("aws_credentials")
-        _add_column_if_missing("aws_credentials", "is_default BOOLEAN DEFAULT 0 NOT NULL")
-        _add_column_if_missing("aws_credentials", "vcpu_quota FLOAT")
-        _add_column_if_missing("aws_credentials", "vcpu_tier VARCHAR(32)")
-        _add_column_if_missing("aws_credentials", "static_ip_quota FLOAT")
-        _add_column_if_missing("aws_credentials", "used_vcpu FLOAT")
-        _add_column_if_missing("aws_credentials", "used_instance_count INTEGER")
-        _add_column_if_missing("aws_credentials", "quota_region VARCHAR(32)")
-        _add_column_if_missing("aws_credentials", "quota_message TEXT")
-        _add_column_if_missing("aws_credentials", "quota_checked_at DATETIME")
-        # 检测旧 unique(user_id)：通过索引名粗判，或直接尝试插入逻辑依赖 is_default
-        # 若缺少多 Key 支持所需结构，重建表并迁移数据
-        with engine.begin() as conn:
-            idx_rows = conn.execute(text("PRAGMA index_list('aws_credentials')")).fetchall()
-            # SQLite unique constraint on user_id creates an index; recreate if unique index on user_id only
-            need_rebuild = False
-            for row in idx_rows:
-                # row: (seq, name, unique, origin, partial)
-                if row[2]:  # unique
-                    info = conn.execute(text(f"PRAGMA index_info('{row[1]}')")).fetchall()
-                    col_ids = [r[2] for r in info]
-                    if col_ids == ["user_id"]:
-                        need_rebuild = True
-                        break
-            if need_rebuild:
-                conn.execute(text("ALTER TABLE aws_credentials RENAME TO aws_credentials_old"))
-                conn.execute(
-                    text(
-                        """
-                        CREATE TABLE aws_credentials (
-                            id INTEGER NOT NULL PRIMARY KEY,
-                            user_id INTEGER NOT NULL,
-                            access_key_id_enc TEXT NOT NULL,
-                            secret_access_key_enc TEXT NOT NULL,
-                            account_label VARCHAR(128),
-                            is_default BOOLEAN DEFAULT 0 NOT NULL,
-                            last_validated_at DATETIME,
-                            created_at DATETIME,
-                            FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE
-                        )
-                        """
+    """在一个 SQLite 写事务内迁移旧表，保留数据并检查外键。"""
+    with engine.connect() as conn:
+        conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
+        conn.exec_driver_sql("BEGIN IMMEDIATE")
+        try:
+            existing_tables = set(inspect(conn).get_table_names())
+            for table_name in ("users", "aws_credentials", "instance_settings", "traffic_usage"):
+                table = Base.metadata.tables[table_name]
+                legacy_name = f"{table_name}_old"
+                if legacy_name in existing_tables:
+                    if table_name in existing_tables:
+                        raise RuntimeError(f"发现未完成的旧版迁移：{table_name}；请从升级前备份恢复")
+                    conn.exec_driver_sql(
+                        f"ALTER TABLE {_quote(conn, legacy_name)} RENAME TO {_quote(conn, table_name)}"
                     )
-                )
-                conn.execute(
-                    text(
-                        """
-                        INSERT INTO aws_credentials
-                        (id, user_id, access_key_id_enc, secret_access_key_enc, account_label,
-                         is_default, last_validated_at, created_at)
-                        SELECT id, user_id, access_key_id_enc, secret_access_key_enc, account_label,
-                               1, last_validated_at, created_at
-                        FROM aws_credentials_old
-                        """
-                    )
-                )
-                conn.execute(text("DROP TABLE aws_credentials_old"))
-                conn.execute(text("CREATE INDEX ix_aws_credentials_user_id ON aws_credentials (user_id)"))
-
-    # instance_settings / traffic_usage 增加 credential_id、auto_stop
-    if "instance_settings" in tables:
-        cols = _sqlite_columns("instance_settings")
-        if "credential_id" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE instance_settings RENAME TO instance_settings_old"))
-                conn.execute(
-                    text(
-                        """
-                        CREATE TABLE instance_settings (
-                            id INTEGER NOT NULL PRIMARY KEY,
-                            user_id INTEGER NOT NULL,
-                            credential_id INTEGER NOT NULL,
-                            region VARCHAR(32) NOT NULL,
-                            instance_name VARCHAR(128) NOT NULL,
-                            monthly_limit_gb FLOAT,
-                            auto_stop_on_limit BOOLEAN DEFAULT 0 NOT NULL,
-                            note VARCHAR(255),
-                            created_at DATETIME,
-                            FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
-                            FOREIGN KEY(credential_id) REFERENCES aws_credentials (id) ON DELETE CASCADE,
-                            UNIQUE (user_id, credential_id, region, instance_name)
-                        )
-                        """
-                    )
-                )
-                # 旧数据：绑定到该用户默认/第一组凭证
-                conn.execute(
-                    text(
-                        """
-                        INSERT INTO instance_settings
-                        (id, user_id, credential_id, region, instance_name, monthly_limit_gb,
-                         auto_stop_on_limit, note, created_at)
-                        SELECT o.id, o.user_id,
-                               (SELECT c.id FROM aws_credentials c WHERE c.user_id = o.user_id
-                                ORDER BY c.is_default DESC, c.id ASC LIMIT 1),
-                               o.region, o.instance_name, o.monthly_limit_gb, 0, o.note, o.created_at
-                        FROM instance_settings_old o
-                        WHERE EXISTS (
-                            SELECT 1 FROM aws_credentials c WHERE c.user_id = o.user_id
-                        )
-                        """
-                    )
-                )
-                conn.execute(text("DROP TABLE instance_settings_old"))
-        else:
-            _add_column_if_missing(
-                "instance_settings", "auto_stop_on_limit BOOLEAN DEFAULT 0 NOT NULL"
-            )
-
-    if "traffic_usage" in tables:
-        cols = _sqlite_columns("traffic_usage")
-        if "credential_id" not in cols:
-            with engine.begin() as conn:
-                conn.execute(text("ALTER TABLE traffic_usage RENAME TO traffic_usage_old"))
-                conn.execute(
-                    text(
-                        """
-                        CREATE TABLE traffic_usage (
-                            id INTEGER NOT NULL PRIMARY KEY,
-                            user_id INTEGER NOT NULL,
-                            credential_id INTEGER NOT NULL,
-                            region VARCHAR(32) NOT NULL,
-                            instance_name VARCHAR(128) NOT NULL,
-                            year_month VARCHAR(7) NOT NULL,
-                            network_in_bytes BIGINT DEFAULT 0 NOT NULL,
-                            network_out_bytes BIGINT DEFAULT 0 NOT NULL,
-                            last_synced_at DATETIME,
-                            FOREIGN KEY(user_id) REFERENCES users (id) ON DELETE CASCADE,
-                            FOREIGN KEY(credential_id) REFERENCES aws_credentials (id) ON DELETE CASCADE,
-                            UNIQUE (user_id, credential_id, region, instance_name, year_month)
-                        )
-                        """
-                    )
-                )
-                conn.execute(
-                    text(
-                        """
-                        INSERT INTO traffic_usage
-                        (id, user_id, credential_id, region, instance_name, year_month,
-                         network_in_bytes, network_out_bytes, last_synced_at)
-                        SELECT o.id, o.user_id,
-                               (SELECT c.id FROM aws_credentials c WHERE c.user_id = o.user_id
-                                ORDER BY c.is_default DESC, c.id ASC LIMIT 1),
-                               o.region, o.instance_name, o.year_month,
-                               o.network_in_bytes, o.network_out_bytes, o.last_synced_at
-                        FROM traffic_usage_old o
-                        WHERE EXISTS (
-                            SELECT 1 FROM aws_credentials c WHERE c.user_id = o.user_id
-                        )
-                        """
-                    )
-                )
-                conn.execute(text("DROP TABLE traffic_usage_old"))
+                    existing_tables.add(table_name)
+                if table_name not in existing_tables:
+                    table.create(conn)
+                    continue
+                old_columns = {column["name"] for column in inspect(conn).get_columns(table_name)}
+                if _needs_rebuild(conn, table, old_columns):
+                    _rebuild_table(conn, table, old_columns)
+            Base.metadata.create_all(bind=conn)
+            violations = conn.exec_driver_sql("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise RuntimeError(f"数据库迁移发现 {len(violations)} 条无效外键，已取消迁移")
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.exec_driver_sql("PRAGMA foreign_keys=ON")
 
 
 def init_db() -> None:
     from app import models  # noqa: F401
 
-    Base.metadata.create_all(bind=engine)
-    migrate_schema()
-    # 迁移后可能新建表，再 create_all 一次补齐
-    Base.metadata.create_all(bind=engine)
+    if engine.dialect.name == "sqlite":
+        migrate_schema()
+    else:
+        Base.metadata.create_all(bind=engine)

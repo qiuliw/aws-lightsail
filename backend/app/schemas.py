@@ -1,6 +1,11 @@
 from datetime import datetime
+from typing import Annotated
+from unicodedata import category
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field
+
+
+TrafficLimit = Annotated[float, Field(ge=0, allow_inf_nan=False)]
 
 
 class TokenResponse(BaseModel):
@@ -36,14 +41,14 @@ class UserCreate(BaseModel):
     username: str = Field(min_length=2, max_length=64)
     password: str = Field(min_length=6)
     is_admin: bool = False
-    monthly_limit_gb: float | None = None
+    monthly_limit_gb: TrafficLimit | None = None
     auto_stop_on_limit_default: bool = False
 
 
 class UserUpdate(BaseModel):
     password: str | None = Field(default=None, min_length=6)
     is_admin: bool | None = None
-    monthly_limit_gb: float | None = None
+    monthly_limit_gb: TrafficLimit | None = None
     auto_stop_on_limit_default: bool | None = None
 
 
@@ -96,6 +101,36 @@ class CredentialOut(BaseModel):
     last_validated_at: datetime | None = None
 
 
+class InstanceTag(BaseModel):
+    key: str
+    value: str = ""
+
+
+def _validate_instance_tags(tags: list[InstanceTag]) -> list[InstanceTag]:
+    keys = set()
+    for tag in tags:
+        if not tag.key.strip() or len(tag.key) > 128:
+            raise ValueError("标签键须为 1–128 个字符")
+        if len(tag.value) > 256:
+            raise ValueError("标签值最多 256 个字符")
+        if any(text.lower().startswith("aws:") for text in (tag.key, tag.value)):
+            raise ValueError("标签键和值不能以 aws: 开头")
+        if any(
+            category(char)[0] not in "LN" and category(char) != "Zs" and char not in "+-=._:/@"
+            for char in tag.key + tag.value
+        ):
+            raise ValueError("标签只支持字母、数字、空格和 + - = . _ : / @")
+        if tag.key in keys:
+            raise ValueError(f"标签键重复：{tag.key}")
+        keys.add(tag.key)
+    return tags
+
+
+WritableInstanceTags = Annotated[
+    list[InstanceTag], Field(max_length=50), AfterValidator(_validate_instance_tags)
+]
+
+
 class InstanceCreate(BaseModel):
     region: str
     instance_name: str = Field(min_length=2, max_length=64, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9\-]*$")
@@ -104,19 +139,23 @@ class InstanceCreate(BaseModel):
     allocate_static_ip: bool = True
     availability_zone: str | None = None
     credential_id: int | None = None
-    # 自定义登录密码（通过 userData 注入；不落库）
+    # 通过 userData 注入，同时在面板加密保存用于导出
     password: str | None = Field(default=None, min_length=8, max_length=64)
     # 可选：LINUX_UNIX / WINDOWS，用于选择注入脚本
     platform: str | None = None
     # 创建后开放全部防火墙端口（0-65535 / all / 任意 IPv4+IPv6）
-    open_all_ports: bool = True
+    open_all_ports: bool = False
     # Linux 实例是否显式开启 SSH 密码登录（含 root）
-    enable_ssh_password_auth: bool = True
+    enable_ssh_password_auth: bool = False
+    tags: WritableInstanceTags = Field(default_factory=list)
 
 
-class InstanceSettingsUpdate(BaseModel):
-    monthly_limit_gb: float | None = None
+class InstanceLimitUpdate(BaseModel):
+    monthly_limit_gb: TrafficLimit | None = None
     auto_stop_on_limit: bool | None = None
+
+
+class InstanceSettingsUpdate(InstanceLimitUpdate):
     note: str | None = None
     password: str | None = None
 
@@ -133,12 +172,12 @@ class InstanceTraffic(BaseModel):
 class InstanceOut(BaseModel):
     name: str
     region: str
+    arn: str | None = None
     availability_zone: str | None = None
     state: str
     public_ip: str | None = None
     private_ip: str | None = None
     username: str | None = None
-    password: str | None = None
     ssh_key_name: str | None = None
     blueprint_id: str | None = None
     blueprint_name: str | None = None
@@ -152,6 +191,7 @@ class InstanceOut(BaseModel):
     note: str | None = None
     credential_id: int | None = None
     account_label: str | None = None
+    tags: list[InstanceTag] = Field(default_factory=list)
 
 
 class CreateInstanceResponse(BaseModel):
@@ -205,11 +245,13 @@ class ChangeIpResponse(BaseModel):
     new_ip: str | None = None
     static_ip_name: str
     message: str
+    warning: str | None = None
 
 
 class TrafficInstanceRow(BaseModel):
     region: str
     name: str
+    arn: str | None = None
     credential_id: int | None = None
     account_label: str | None = None
     in_gb: float
@@ -287,6 +329,7 @@ class OperationResult(BaseModel):
     message: str
     region: str
     name: str
+    warning: str | None = None
 
 
 TokenResponse.model_rebuild()

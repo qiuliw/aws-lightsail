@@ -9,7 +9,15 @@ from app.config import get_settings
 
 
 def hash_password(password: str) -> str:
-    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+    encoded = password.encode("utf-8")
+    if len(encoded) > 72:
+        raise ValueError("密码不能超过 72 字节")
+    return bcrypt.hashpw(encoded, bcrypt.gensalt()).decode("utf-8")
+
+
+def validate_admin_password(password: str) -> None:
+    if len(password.strip()) < 12:
+        raise ValueError("管理员密码至少需要 12 个字符")
 
 
 def verify_password(plain: str, hashed: str) -> bool:
@@ -19,19 +27,20 @@ def verify_password(plain: str, hashed: str) -> bool:
         return False
 
 
-def create_access_token(subject: str, extra: dict[str, Any] | None = None) -> str:
+def create_access_token(user_id: int, auth_id: str) -> str:
     settings = get_settings()
     expire = datetime.now(timezone.utc) + timedelta(minutes=settings.access_token_expire_minutes)
-    payload: dict[str, Any] = {"sub": subject, "exp": expire}
-    if extra:
-        payload.update(extra)
+    payload = {"sub": str(user_id), "sid": auth_id, "exp": expire}
     return jwt.encode(payload, settings.secret_key, algorithm=settings.jwt_algorithm)
 
 
 def decode_access_token(token: str) -> dict[str, Any]:
     settings = get_settings()
     try:
-        return jwt.decode(token, settings.secret_key, algorithms=[settings.jwt_algorithm])
+        return jwt.decode(
+            token, settings.secret_key, algorithms=[settings.jwt_algorithm],
+            options={"require_exp": True, "require_sub": True},
+        )
     except JWTError as exc:
         raise ValueError("无效或过期的令牌") from exc
 
@@ -55,7 +64,7 @@ def decrypt_secret(token: str) -> str:
     try:
         return _fernet().decrypt(token.encode("utf-8")).decode("utf-8")
     except InvalidToken as exc:
-        raise RuntimeError("凭证解密失败，可能 ENCRYPTION_KEY 已更换，请重新绑定 AWS Key") from exc
+        raise RuntimeError("无法解密已保存的数据，请核对 ENCRYPTION_KEY") from exc
 
 
 def mask_access_key(access_key_id: str) -> str:

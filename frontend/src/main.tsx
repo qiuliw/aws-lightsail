@@ -13,6 +13,7 @@ ReactDOM.createRoot(document.getElementById('root')!).render(
       theme={{
         token: {
           colorPrimary: '#1677ff',
+          colorBgLayout: '#f5f7fb',
           borderRadius: 8,
         },
       }}

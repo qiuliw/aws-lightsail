@@ -7,10 +7,13 @@ import logging
 import re
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timezone
 from typing import Any
+from uuid import uuid4
 
 import boto3
+from botocore.config import Config
 from botocore.exceptions import BotoCoreError, ClientError
 
 logger = logging.getLogger(__name__)
@@ -23,12 +26,18 @@ class LightsailError(Exception):
         self.code = code
 
 
+class LightsailOperationPending(LightsailError):
+    def __init__(self, message: str = "AWS 操作结果待确认，请刷新或到 AWS 控制台核对后再操作"):
+        super().__init__(message, code="OperationPending")
+
+
 def make_client(access_key_id: str, secret_access_key: str, region: str = "us-east-1"):
     return boto3.client(
         "lightsail",
         region_name=region,
         aws_access_key_id=access_key_id,
         aws_secret_access_key=secret_access_key,
+        config=Config(connect_timeout=5, read_timeout=15, retries={"total_max_attempts": 1}),
     )
 
 
@@ -278,9 +287,9 @@ def get_lightsail_account_quotas(
                 result["used_vcpu"] = usage["used_vcpu"]
                 result["used_instance_count"] = usage["instance_count"]
                 result["used_static_ips"] = usage["used_static_ips"]
-                if vcpu is not None:
+                if vcpu is not None and usage["used_vcpu"] is not None:
                     result["remaining_vcpu"] = max(0.0, float(vcpu) - float(usage["used_vcpu"]))
-                if static_ips is not None:
+                if static_ips is not None and usage["used_static_ips"] is not None:
                     result["remaining_static_ips"] = max(
                         0, int(static_ips) - int(usage["used_static_ips"])
                     )
@@ -303,36 +312,14 @@ def get_lightsail_account_quotas(
 def _sum_vcpu_usage_in_region(
     access_key_id: str, secret_access_key: str, region: str
 ) -> dict[str, Any]:
-    """按当前 Region 已有实例估算占用的 vCPU（用 bundle 的 cpuCount）。"""
     client = make_client(access_key_id, secret_access_key, region)
     instances = _paginate_instances(client)
-    # bundle_id -> cpu
-    cpu_by_bundle: dict[str, int] = {}
-    try:
-        page_token = None
-        while True:
-            kwargs: dict[str, Any] = {}
-            if page_token:
-                kwargs["pageToken"] = page_token
-            resp = client.get_bundles(**kwargs)
-            for b in resp.get("bundles", []) or []:
-                bid = b.get("bundleId")
-                if bid and b.get("cpuCount") is not None:
-                    cpu_by_bundle[bid] = int(b["cpuCount"])
-            page_token = resp.get("nextPageToken")
-            if not page_token:
-                break
-    except Exception:  # noqa: BLE001
-        logger.exception("get_bundles 失败，用量按 1 vCPU/实例估算")
-
-    used = 0
-    for inst in instances:
-        bid = inst.get("bundleId") or ""
-        used += cpu_by_bundle.get(bid, 1)
-    used_static_ips = 0
+    cpus = [(instance.get("hardware") or {}).get("cpuCount") for instance in instances]
+    used = sum(cpus) if all(isinstance(cpu, int) and cpu > 0 for cpu in cpus) else None
+    used_static_ips = None
     try:
         used_static_ips = len(_paginate_static_ips(client))
-    except Exception:  # noqa: BLE001
+    except (ClientError, BotoCoreError):
         logger.warning("统计静态 IP 用量失败")
     return {
         "used_vcpu": used,
@@ -342,6 +329,8 @@ def _sum_vcpu_usage_in_region(
 
 
 def _raise_from_aws(exc: Exception) -> None:
+    if isinstance(exc, LightsailError):
+        raise exc
     if isinstance(exc, ClientError):
         err = exc.response.get("Error", {})
         code = err.get("Code", "ClientError")
@@ -507,12 +496,12 @@ def _paginate_static_ips(client) -> list[dict[str, Any]]:
 
 
 def list_instances_in_region(
-    access_key_id: str, secret_access_key: str, region: str
+    access_key_id: str, secret_access_key: str, region: str, *, include_static_ips: bool = True
 ) -> list[dict[str, Any]]:
     try:
         client = make_client(access_key_id, secret_access_key, region)
         instances = _paginate_instances(client)
-        static_ips = _paginate_static_ips(client)
+        static_ips = _paginate_static_ips(client) if include_static_ips else []
         attached_map: dict[str, dict[str, Any]] = {}
         for sip in static_ips:
             if sip.get("isAttached") and sip.get("attachedTo"):
@@ -529,6 +518,7 @@ def list_instances_in_region(
                 created = created.replace(tzinfo=timezone.utc)
             result.append(
                 {
+                    "arn": inst.get("arn"),
                     "name": name,
                     "region": loc.get("regionName") or region,
                     "availability_zone": loc.get("availabilityZone"),
@@ -543,6 +533,7 @@ def list_instances_in_region(
                     "is_static_ip": bool(inst.get("isStaticIp") or sip),
                     "static_ip_name": sip.get("name") if sip else None,
                     "created_at": created,
+                    "tags": inst.get("tags") or [],
                 }
             )
         return result
@@ -552,12 +543,13 @@ def list_instances_in_region(
 
 
 def get_instance(
-    access_key_id: str, secret_access_key: str, region: str, name: str
+    access_key_id: str, secret_access_key: str, region: str, name: str, *,
+    include_static_ips: bool = True, expected_arn: str | None = None,
 ) -> dict[str, Any]:
     try:
         client = make_client(access_key_id, secret_access_key, region)
-        inst = client.get_instance(instanceName=name).get("instance") or {}
-        static_ips = _paginate_static_ips(client)
+        inst = _get_instance_resource(client, name, expected_arn)
+        static_ips = _paginate_static_ips(client) if include_static_ips else []
         sip = next(
             (s for s in static_ips if s.get("isAttached") and s.get("attachedTo") == name),
             None,
@@ -568,6 +560,7 @@ def get_instance(
         if isinstance(created, datetime) and created.tzinfo is None:
             created = created.replace(tzinfo=timezone.utc)
         return {
+            "arn": inst.get("arn"),
             "name": inst.get("name") or name,
             "region": loc.get("regionName") or region,
             "availability_zone": loc.get("availabilityZone"),
@@ -582,10 +575,64 @@ def get_instance(
             "is_static_ip": bool(inst.get("isStaticIp") or sip),
             "static_ip_name": sip.get("name") if sip else None,
             "created_at": created,
+            "tags": inst.get("tags") or [],
         }
     except Exception as exc:  # noqa: BLE001
         _raise_from_aws(exc)
         return {}
+
+
+def _get_instance_resource(client, name: str, expected_arn: str | None = None) -> dict[str, Any]:
+    instance = _call_with_throttle_retry(client.get_instance, instanceName=name).get("instance")
+    if not instance:
+        raise LightsailError("实例不存在", code="NotFoundException")
+    if expected_arn is not None and instance.get("arn") != expected_arn:
+        raise LightsailError("实例身份已变化，请刷新后重试", code="InstanceIdentityChanged")
+    return instance
+
+
+def ensure_instance_exists(
+    access_key_id: str, secret_access_key: str, region: str, name: str, expected_arn: str | None = None
+) -> str:
+    try:
+        client = make_client(access_key_id, secret_access_key, region)
+        arn = _get_instance_resource(client, name, expected_arn).get("arn")
+        if not arn:
+            raise LightsailError("无法确认实例身份", code="InstanceIdentityUnknown")
+        return arn
+    except LightsailError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _raise_from_aws(exc)
+
+
+def tag_instance(
+    access_key_id: str,
+    secret_access_key: str,
+    region: str,
+    name: str,
+    tags: list[dict[str, str]],
+    expected_arn: str | None = None,
+) -> None:
+    try:
+        client = make_client(access_key_id, secret_access_key, region)
+        instance = _get_instance_resource(client, name, expected_arn)
+        tag_keys = {tag["key"] for tag in tags}
+        tag_keys.update(
+            tag["key"] for tag in (instance.get("tags") or [])
+            if tag.get("key") and not tag["key"].lower().startswith("aws:")
+        )
+        if len(tag_keys) > 50:
+            raise LightsailError("每台实例最多 50 个标签，请先移除不再使用的标签")
+        request: dict[str, Any] = {"resourceName": name, "tags": tags}
+        if instance.get("arn"):
+            request["resourceArn"] = instance["arn"]
+        response = _call_with_throttle_retry(client.tag_resource, **request)
+        _raise_for_failed_operations(response)
+    except LightsailError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        _raise_from_aws(exc)
 
 
 def get_default_key_pair_pem(
@@ -711,10 +758,13 @@ def open_all_instance_ports(client, instance_name: str) -> None:
         },
     ]
     try:
-        client.put_instance_public_ports(portInfos=port_infos, instanceName=instance_name)
+        response = _submit_mutation(
+            client.put_instance_public_ports, portInfos=port_infos, instanceName=instance_name
+        )
     except ClientError:
         # 部分账号/镜像对 lightsail-connect 条目敏感时，降级为仅全端口开放
-        client.put_instance_public_ports(
+        response = _submit_mutation(
+            client.put_instance_public_ports,
             portInfos=[
                 {
                     "fromPort": 0,
@@ -726,6 +776,7 @@ def open_all_instance_ports(client, instance_name: str) -> None:
             ],
             instanceName=instance_name,
         )
+    _wait_for_operations(client, response)
 
 
 _THROTTLE_ERROR_CODES = {
@@ -733,7 +784,6 @@ _THROTTLE_ERROR_CODES = {
     "ThrottlingException",
     "TooManyRequestsException",
     "RequestLimitExceeded",
-    "LimitExceededException",
 }
 
 
@@ -749,6 +799,127 @@ def _call_with_throttle_retry(fn, *args, max_retries: int = 4, **kwargs):
             raise
 
 
+def _raise_for_failed_operations(response: dict[str, Any]) -> None:
+    for operation in _returned_operations(response):
+        if operation.get("status") == "Failed":
+            message = operation.get("errorDetails") or operation.get("errorCode") or "AWS 操作失败"
+            raise LightsailError(message, code=operation.get("errorCode"))
+
+
+def _returned_operations(response: dict[str, Any]) -> list[dict[str, Any]]:
+    if response.get("operation"):
+        return [response["operation"]]
+    return response.get("operations") or []
+
+
+def _submit_mutation(fn, *args, **kwargs) -> dict[str, Any]:
+    try:
+        return _call_with_throttle_retry(fn, *args, **kwargs)
+    except ClientError as exc:
+        status = exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode", 0)
+        code = exc.response.get("Error", {}).get("Code", "")
+        if status >= 500 or code in {"RequestTimeout", "RequestTimeoutException"}:
+            raise LightsailOperationPending() from exc
+        raise
+    except BotoCoreError as exc:
+        raise LightsailOperationPending() from exc
+
+
+def _wait_for_operations(client, response: dict[str, Any], timeout: int = 25) -> None:
+    operations = _returned_operations(response)
+    if not operations:
+        raise LightsailOperationPending()
+    deadline = time.monotonic() + timeout
+    while True:
+        _raise_for_failed_operations({"operations": operations})
+        pending = [
+            operation for operation in operations
+            if operation.get("status") not in {"Completed", "Succeeded"}
+            or operation.get("isTerminal") is False
+        ]
+        if not pending:
+            return
+        if time.monotonic() >= deadline or any(not operation.get("id") for operation in pending):
+            raise LightsailOperationPending()
+        try:
+            operations = [
+                client.get_operation(operationId=operation["id"]).get("operation") or operation
+                for operation in pending
+            ]
+        except (ClientError, BotoCoreError) as exc:
+            raise LightsailOperationPending() from exc
+        if any(
+            operation.get("status") not in {"Succeeded", "Completed", "Failed"}
+            or operation.get("isTerminal") is False
+            for operation in operations
+        ):
+            time.sleep(1)
+
+
+def _get_static_ip(client, name: str) -> dict[str, Any] | None:
+    try:
+        return client.get_static_ip(staticIpName=name).get("staticIp") or None
+    except ClientError as exc:
+        if exc.response.get("Error", {}).get("Code") == "NotFoundException":
+            return None
+        raise
+
+
+def _allocate_static_ip(client) -> dict[str, Any]:
+    name = f"ls-ip-{uuid4().hex}"
+    try:
+        response = _submit_mutation(client.allocate_static_ip, staticIpName=name)
+        _wait_for_operations(client, response)
+    except LightsailOperationPending as exc:
+        raise LightsailOperationPending(f"静态 IP {name} 分配结果待确认，请到 AWS 控制台检查") from exc
+    try:
+        allocation = _get_static_ip(client, name)
+    except (ClientError, BotoCoreError) as exc:
+        raise LightsailOperationPending(f"无法确认静态 IP {name} 的状态，请到 AWS 控制台检查") from exc
+    if not allocation or not allocation.get("arn") or allocation.get("isAttached"):
+        raise LightsailOperationPending(f"无法确认静态 IP {name} 的状态，请到 AWS 控制台检查")
+    return {**allocation, "name": name}
+
+
+def _attach_static_ip(client, allocation: dict[str, Any], name: str, instance_arn: str) -> dict[str, Any]:
+    _get_instance_resource(client, name, instance_arn)
+    ip_name = allocation["name"]
+    current = _get_static_ip(client, ip_name)
+    if not current or current.get("arn") != allocation.get("arn") or current.get("isAttached"):
+        raise LightsailError(f"静态 IP {ip_name} 的关联已变化")
+    response = _submit_mutation(client.attach_static_ip, staticIpName=ip_name, instanceName=name)
+    _wait_for_operations(client, response)
+    try:
+        current = _get_static_ip(client, ip_name)
+        _get_instance_resource(client, name, instance_arn)
+    except (ClientError, BotoCoreError, LightsailError) as exc:
+        raise LightsailOperationPending(f"静态 IP {ip_name} 绑定结果待确认") from exc
+    if (
+        not current
+        or current.get("arn") != allocation.get("arn")
+        or not current.get("isAttached")
+        or current.get("attachedTo") != name
+    ):
+        raise LightsailOperationPending(f"静态 IP {ip_name} 绑定结果待确认")
+    return current
+
+
+def _release_unattached_ip(client, allocation: dict[str, Any]) -> bool:
+    name = allocation["name"]
+    try:
+        current = _get_static_ip(client, name)
+        if current is None or (allocation.get("arn") and allocation["arn"] != current.get("arn")):
+            return True
+        if not allocation.get("arn") or current.get("isAttached") or current.get("attachedTo"):
+            return False
+        response = _submit_mutation(client.release_static_ip, staticIpName=name)
+        _wait_for_operations(client, response)
+        return True
+    except (ClientError, BotoCoreError, LightsailError):
+        logger.warning("无法确认已释放静态 IP %s", name)
+        return False
+
+
 def create_instance(
     access_key_id: str,
     secret_access_key: str,
@@ -760,8 +931,10 @@ def create_instance(
     allocate_static_ip: bool = True,
     password: str | None = None,
     platform: str | None = None,
-    open_all_ports: bool = True,
-    enable_ssh_password_auth: bool = True,
+    open_all_ports: bool = False,
+    enable_ssh_password_auth: bool = False,
+    tags: list[dict[str, str]] | None = None,
+    on_created: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
     try:
         client = make_client(access_key_id, secret_access_key, region)
@@ -778,6 +951,8 @@ def create_instance(
             "blueprintId": blueprint_id,
             "bundleId": bundle_id,
         }
+        if tags:
+            create_kwargs["tags"] = tags
         if password or (enable_ssh_password_auth and not _is_windows_platform(platform, blueprint_id)):
             ud = build_password_user_data(
                 password,
@@ -788,67 +963,63 @@ def create_instance(
             if ud:
                 create_kwargs["userData"] = ud
 
-        _call_with_throttle_retry(client.create_instances, **create_kwargs)
-
-        # 等待实例离开 pending，再配置防火墙 / 静态 IP
-        _wait_instance_not_pending(client, instance_name, timeout=120)
+        response = _submit_mutation(client.create_instances, **create_kwargs)
+        _wait_for_operations(client, response)
+        instance = _wait_for_created_instance(client, instance_name)
+        instance_arn = instance["arn"]
+        if on_created is not None:
+            on_created(instance)
+        ready = (instance.get("state") or {}).get("name") in {"running", "stopped"}
 
         firewall_opened = False
         firewall_error: str | None = None
-        if open_all_ports:
+        if open_all_ports and ready:
             try:
-                _call_with_throttle_retry(open_all_instance_ports, client, instance_name)
+                _get_instance_resource(client, instance_name, instance_arn)
+                open_all_instance_ports(client, instance_name)
                 firewall_opened = True
-            except Exception as exc:  # noqa: BLE001
-                # 实例已创建成功，防火墙失败不整体失败
-                firewall_error = str(exc)
-                logger.exception("开放全部端口失败: %s", instance_name)
+            except (ClientError, BotoCoreError, LightsailError):
+                firewall_error = "防火墙配置结果待确认"
 
         static_ip_name = None
-        static_ip_error = False
-        if allocate_static_ip:
-            static_ip_name = f"{instance_name}-sip-{int(time.time())}"
+        static_ip_error: str | None = None
+        public_ip = instance.get("publicIpAddress")
+        if allocate_static_ip and ready:
+            allocation = None
             try:
-                _call_with_throttle_retry(client.allocate_static_ip, staticIpName=static_ip_name)
-                _call_with_throttle_retry(
-                    client.attach_static_ip,
-                    staticIpName=static_ip_name,
-                    instanceName=instance_name,
-                )
-            except Exception:
-                # 绑定失败时尽量释放，避免残留计费
-                try:
-                    client.release_static_ip(staticIpName=static_ip_name)
-                except Exception:  # noqa: BLE001
-                    logger.exception("释放孤立静态 IP 失败: %s", static_ip_name)
-                static_ip_name = None
-                static_ip_error = True
+                allocation = _allocate_static_ip(client)
+                attached = _attach_static_ip(client, allocation, instance_name, instance_arn)
+                static_ip_name = allocation["name"]
+                public_ip = attached.get("ipAddress") or public_ip
+            except LightsailOperationPending as exc:
+                static_ip_error = exc.message
+            except (ClientError, BotoCoreError, LightsailError):
+                static_ip_error = "静态 IP 配置失败"
+                if allocation and not _release_unattached_ip(client, allocation):
+                    static_ip_error += f"，请检查静态 IP {allocation['name']}"
 
-        parts = ["实例创建请求已提交"]
+        parts = ["实例创建成功" if ready else "实例创建中，可在实例列表查看进度"]
+        if not ready and (open_all_ports or allocate_static_ip):
+            parts.append("附加网络配置未执行")
         if firewall_opened:
             parts.append("已开放全部防火墙端口(0-65535)")
         elif open_all_ports and firewall_error:
-            parts.append("开放全部端口失败，可稍后在控制台手动放行")
+            parts.append(firewall_error)
         if static_ip_name:
-            parts.append("并已分配静态 IP")
+            parts.append("已绑定静态 IP")
         elif allocate_static_ip and static_ip_error:
-            parts.append("自动绑定静态 IP 失败，可稍后使用「换 IP」功能")
+            parts.append(static_ip_error)
         if password:
             parts.append("已注入自定义密码（首次启动后生效）")
 
-        public_ip: str | None = None
-        try:
-            inst_info = client.get_instance(instanceName=instance_name).get("instance") or {}
-            public_ip = inst_info.get("publicIpAddress")
-        except Exception:  # noqa: BLE001
-            public_ip = None
-
         return {
+            "arn": instance_arn,
             "name": instance_name,
             "region": region,
             "public_ip": public_ip,
             "static_ip_name": static_ip_name,
-            "message": "，".join(parts) if len(parts) == 1 else parts[0] + "，" + "，".join(parts[1:]),
+            "message": "，".join(parts),
+            "ready": ready,
         }
     except LightsailError:
         raise
@@ -857,192 +1028,232 @@ def create_instance(
         return {}
 
 
-def _wait_instance_not_pending(client, name: str, timeout: int = 120) -> None:
-    deadline = time.time() + timeout
-    while time.time() < deadline:
+def _wait_for_created_instance(client, name: str, timeout: int = 45) -> dict[str, Any]:
+    deadline = time.monotonic() + timeout
+    last: dict[str, Any] = {}
+    while True:
         try:
-            inst = client.get_instance(instanceName=name).get("instance") or {}
-            state = (inst.get("state") or {}).get("name") or ""
-            if state and state.lower() not in {"pending", ""}:
-                return
-        except ClientError:
-            pass
-        time.sleep(3)
+            last = _get_instance_resource(client, name)
+        except (ClientError, BotoCoreError, LightsailError) as exc:
+            if not _is_not_found(exc):
+                raise LightsailOperationPending("AWS 已提交创建，请在实例列表核对结果") from exc
+        if last.get("arn") and (last.get("state") or {}).get("name") in {"running", "stopped"}:
+            return last
+        if time.monotonic() >= deadline:
+            if last.get("arn") and (last.get("state") or {}).get("name") == "pending":
+                return last
+            raise LightsailOperationPending("AWS 已提交创建，请在实例列表核对结果")
+        time.sleep(2)
 
 
-def start_instance(access_key_id: str, secret_access_key: str, region: str, name: str) -> None:
+def _is_not_found(exc: Exception) -> bool:
+    if isinstance(exc, LightsailError):
+        return exc.code == "NotFoundException"
+    if isinstance(exc, ClientError):
+        return exc.response.get("Error", {}).get("Code") == "NotFoundException"
+    return False
+
+
+def start_instance(
+    access_key_id: str, secret_access_key: str, region: str, name: str, *, expected_arn: str | None = None
+) -> None:
+    _submit_power_action(access_key_id, secret_access_key, region, name, "start_instance", expected_arn)
+
+
+def stop_instance(
+    access_key_id: str, secret_access_key: str, region: str, name: str, *, expected_arn: str | None = None
+) -> None:
+    _submit_power_action(access_key_id, secret_access_key, region, name, "stop_instance", expected_arn)
+
+
+def reboot_instance(
+    access_key_id: str, secret_access_key: str, region: str, name: str, *, expected_arn: str | None = None
+) -> None:
+    _submit_power_action(access_key_id, secret_access_key, region, name, "reboot_instance", expected_arn)
+
+
+def _submit_power_action(
+    access_key_id: str, secret_access_key: str, region: str, name: str, action: str, expected_arn: str | None
+) -> None:
     try:
         client = make_client(access_key_id, secret_access_key, region)
-        client.start_instance(instanceName=name)
+        if expected_arn is not None:
+            _get_instance_resource(client, name, expected_arn)
+        response = _submit_mutation(getattr(client, action), instanceName=name)
+        _raise_for_failed_operations(response)
+        if not _returned_operations(response):
+            raise LightsailOperationPending()
     except Exception as exc:  # noqa: BLE001
         _raise_from_aws(exc)
 
 
-def stop_instance(access_key_id: str, secret_access_key: str, region: str, name: str) -> None:
+def _restore_static_ip(client, allocation: dict[str, Any], name: str, instance_arn: str) -> bool:
     try:
-        client = make_client(access_key_id, secret_access_key, region)
-        client.stop_instance(instanceName=name)
-    except Exception as exc:  # noqa: BLE001
-        _raise_from_aws(exc)
-
-
-def reboot_instance(access_key_id: str, secret_access_key: str, region: str, name: str) -> None:
-    try:
-        client = make_client(access_key_id, secret_access_key, region)
-        client.reboot_instance(instanceName=name)
-    except Exception as exc:  # noqa: BLE001
-        _raise_from_aws(exc)
-
-
-def _wait_instance_state(client, name: str, target_states: set[str], timeout: int = 120) -> str:
-    deadline = time.time() + timeout
-    last_state = ""
-    while time.time() < deadline:
-        try:
-            inst = client.get_instance(instanceName=name).get("instance") or {}
-            last_state = ((inst.get("state") or {}).get("name") or "").lower()
-            if last_state in target_states:
-                return last_state
-        except ClientError:
-            pass
-        time.sleep(3)
-    return last_state
+        _get_instance_resource(client, name, instance_arn)
+        current = _get_static_ip(client, allocation["name"])
+        if not current or current.get("arn") != allocation["arn"]:
+            return False
+        if current.get("isAttached"):
+            return current.get("attachedTo") == name
+        _attach_static_ip(client, allocation, name, instance_arn)
+        return True
+    except (ClientError, BotoCoreError, LightsailError):
+        return False
 
 
 def change_static_ip(
-    access_key_id: str, secret_access_key: str, region: str, name: str
+    access_key_id: str, secret_access_key: str, region: str, name: str, *, expected_arn: str | None = None
 ) -> dict[str, Any]:
-    """
-    更换实例公网 IP：
-    - 已有静态 IP：先 detach 并 release 旧静态 IP（释放配额），再 allocate 并 attach 新静态 IP。
-    - 无静态 IP：尝试分配静态 IP；若区域静态 IP 配额已满，自动降级为关机再开机换默认公网 IP。
-    """
-    client = make_client(access_key_id, secret_access_key, region)
-    new_sip_name: str | None = None
-    allocated = False
+    """分配并验证新静态 IP 后才释放旧地址。"""
     try:
-        inst = client.get_instance(instanceName=name).get("instance") or {}
-        state = ((inst.get("state") or {}).get("name") or "").lower()
-        if state == "pending":
-            raise LightsailError("实例处于 pending 状态，请稍后再试换 IP", code="Pending")
+        client = make_client(access_key_id, secret_access_key, region)
+        instance = _get_instance_resource(client, name, expected_arn)
+        instance_arn = instance.get("arn")
+        if not instance_arn:
+            raise LightsailError("无法确认实例身份", code="InstanceIdentityUnknown")
+        if (instance.get("state") or {}).get("name") not in {"running", "stopped"}:
+            raise LightsailError("实例当前状态不能更换 IP")
 
-        old_ip = inst.get("publicIpAddress")
-        static_ips = _paginate_static_ips(client)
-        old_sip = next(
-            (s for s in static_ips if s.get("isAttached") and s.get("attachedTo") == name),
+        old_ip = instance.get("publicIpAddress")
+        old = next(
+            (ip for ip in _paginate_static_ips(client) if ip.get("isAttached") and ip.get("attachedTo") == name),
             None,
         )
-        old_sip_name = old_sip.get("name") if old_sip else None
+        if (instance.get("isStaticIp") and not old) or (old and (not old.get("arn") or not old.get("name"))):
+            raise LightsailError("无法确认当前静态 IP 的身份")
 
-        if old_sip_name:
-            # 先解绑并释放旧静态 IP，避免 5/5 满配额时无法申请新静态 IP
-            client.detach_static_ip(staticIpName=old_sip_name)
-            client.release_static_ip(staticIpName=old_sip_name)
-
-        new_sip_name = f"{name}-sip-{int(time.time())}"
         try:
-            client.allocate_static_ip(staticIpName=new_sip_name)
-            allocated = True
+            new = _allocate_static_ip(client)
         except ClientError as exc:
-            err_msg = str(exc.response.get("Error", {}).get("Message", ""))
-            err_code = str(exc.response.get("Error", {}).get("Code", ""))
-            if not old_sip_name and (
-                "maximum number of static IPs" in err_msg or "LimitExceeded" in err_code
-            ):
-                # 无静态 IP 且静态 IP 配额已满：通过关机→开机更换默认动态公网 IP
-                new_sip_name = None
-                if state != "stopped":
-                    client.stop_instance(instanceName=name)
-                    _wait_instance_state(client, name, {"stopped"}, timeout=120)
-                client.start_instance(instanceName=name)
-                _wait_instance_state(client, name, {"running"}, timeout=120)
-                time.sleep(2)
-                refreshed = client.get_instance(instanceName=name).get("instance") or {}
-                new_ip = refreshed.get("publicIpAddress")
-                return {
-                    "instance_name": name,
-                    "region": region,
-                    "old_ip": old_ip,
-                    "new_ip": new_ip,
-                    "static_ip_name": "",
-                    "message": "静态 IP 配额已满，已通过关机再开机更换默认公网 IP",
-                }
+            code = exc.response.get("Error", {}).get("Code", "")
+            if "LimitExceeded" in code:
+                raise LightsailError("静态 IP 配额不足，原地址已保留", code=code) from exc
             raise
 
-        client.attach_static_ip(staticIpName=new_sip_name, instanceName=name)
-
-        # 稍等再读新 IP
-        time.sleep(2)
+        detach_requested = False
         try:
-            refreshed = client.get_instance(instanceName=name).get("instance") or {}
-            new_ip = refreshed.get("publicIpAddress")
-        except Exception:  # noqa: BLE001
-            new_ip = None
+            _get_instance_resource(client, name, instance_arn)
+            if old:
+                old_current = _get_static_ip(client, old["name"])
+                if (
+                    not old_current
+                    or old_current.get("arn") != old["arn"]
+                    or not old_current.get("isAttached")
+                    or old_current.get("attachedTo") != name
+                ):
+                    raise LightsailError("旧静态 IP 的关联已变化，请刷新")
+                _get_instance_resource(client, name, instance_arn)
+                detach_requested = True
+                response = _submit_mutation(client.detach_static_ip, staticIpName=old["name"])
+                _wait_for_operations(client, response)
+        except LightsailOperationPending as exc:
+            released = _release_unattached_ip(client, new)
+            message = f"旧静态 IP {old['name']} 已保留，解绑结果待确认"
+            if not released:
+                message += f"，请检查新分配的地址 {new['name']}"
+            raise LightsailOperationPending(message) from exc
+        except (ClientError, BotoCoreError, LightsailError) as exc:
+            restored = _restore_static_ip(client, old, name, instance_arn) if detach_requested else True
+            released = _release_unattached_ip(client, new)
+            if restored and released:
+                raise
+            message = "更换 IP 未完成"
+            if not restored:
+                message += f"，旧地址 {old['name']} 已保留，请到 AWS 控制台检查关联"
+            if not released:
+                message += f"，请检查新分配的地址 {new['name']}"
+            raise LightsailOperationPending(message) from exc
 
+        try:
+            attached = _attach_static_ip(client, new, name, instance_arn)
+        except LightsailOperationPending as exc:
+            reserved = f"，旧地址 {old['name']} 已保留" if old else ""
+            raise LightsailOperationPending(
+                f"新静态 IP {new['name']} 绑定结果待确认{reserved}，请到 AWS 控制台核对"
+            ) from exc
+        except (ClientError, BotoCoreError, LightsailError) as exc:
+            restored = _restore_static_ip(client, old, name, instance_arn) if old else False
+            released = _release_unattached_ip(client, new)
+            message = "新静态 IP 绑定失败"
+            if old:
+                message += "，已恢复旧地址" if restored else f"，旧地址 {old['name']} 已保留，请到 AWS 控制台恢复关联"
+            if not released:
+                message += f"，请检查新分配的地址 {new['name']}"
+            raise LightsailError(message) from exc
+
+        warning = None
+        if old and not _release_unattached_ip(client, old):
+            warning = f"新地址已绑定，旧静态 IP {old['name']} 未确认释放，请到 AWS 控制台检查"
         return {
             "instance_name": name,
             "region": region,
             "old_ip": old_ip,
-            "new_ip": new_ip,
-            "static_ip_name": new_sip_name,
-            "message": "已先释放旧静态 IP 并更换新静态 IP" if old_sip_name else "已分配并绑定新静态 IP",
+            "new_ip": attached.get("ipAddress") or new.get("ipAddress"),
+            "static_ip_name": new["name"],
+            "message": "已绑定新静态 IP",
+            "warning": warning,
         }
-    except LightsailError:
-        if allocated and new_sip_name:
-            try:
-                client.release_static_ip(staticIpName=new_sip_name)
-            except Exception:  # noqa: BLE001
-                logger.exception("回滚释放新静态 IP 失败: %s", new_sip_name)
-        raise
     except Exception as exc:  # noqa: BLE001
-        if allocated and new_sip_name:
-            try:
-                client.release_static_ip(staticIpName=new_sip_name)
-            except Exception:  # noqa: BLE001
-                logger.exception("回滚释放新静态 IP 失败: %s", new_sip_name)
         _raise_from_aws(exc)
         return {}
 
 
+def _wait_for_instance_removal(client, name: str, instance_arn: str, timeout: int = 10) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            current = _get_instance_resource(client, name)
+        except (ClientError, BotoCoreError, LightsailError) as exc:
+            if _is_not_found(exc):
+                return
+            raise LightsailOperationPending("AWS 已受理删除，实例状态待确认") from exc
+        if current.get("arn") and current["arn"] != instance_arn:
+            return
+        if time.monotonic() >= deadline:
+            raise LightsailOperationPending("AWS 已受理删除，实例状态待确认")
+        time.sleep(1)
+
+
 def delete_instance_and_static_ips(
-    access_key_id: str, secret_access_key: str, region: str, name: str
+    access_key_id: str, secret_access_key: str, region: str, name: str, *, expected_arn: str | None = None
 ) -> dict[str, Any]:
-    """先记录关联静态 IP，删实例，再 release 静态 IP。"""
+    """核实实例已删除后，才清理已解除关联的原静态 IP。"""
     try:
         client = make_client(access_key_id, secret_access_key, region)
-        static_ips = _paginate_static_ips(client)
+        instance = _get_instance_resource(client, name, expected_arn)
+        instance_arn = instance.get("arn")
+        if not instance_arn:
+            raise LightsailError("无法确认实例身份", code="InstanceIdentityUnknown")
         related = [
-            s.get("name")
-            for s in static_ips
-            if s.get("name")
-            and (
-                (s.get("isAttached") and s.get("attachedTo") == name)
-                or (s.get("name") or "").startswith(f"{name}-sip-")
-                or (s.get("name") or "").startswith(f"{name}-ip")
-            )
+            ip for ip in _paginate_static_ips(client)
+            if ip.get("name") and ip.get("isAttached") and ip.get("attachedTo") == name
         ]
-        # 去重
-        related = list(dict.fromkeys([n for n in related if n]))
-
-        client.delete_instance(instanceName=name, forceDeleteAddOns=True)
+        _get_instance_resource(client, name, instance_arn)
+        response = _submit_mutation(client.delete_instance, instanceName=name, forceDeleteAddOns=False)
+        _wait_for_operations(client, response)
+        _wait_for_instance_removal(client, name, instance_arn)
 
         released: list[str] = []
-        for sip_name in related:
-            try:
-                # 删除实例后通常已 detach，仍需 release 避免残留计费
-                client.release_static_ip(staticIpName=sip_name)
-                released.append(sip_name)
-            except ClientError as exc:
-                code = exc.response.get("Error", {}).get("Code", "")
-                # 已不存在则忽略
-                if code not in {"NotFoundException", "InvalidInputException"}:
-                    logger.warning("释放静态 IP %s 失败: %s", sip_name, exc)
+        unresolved: list[str] = []
+        for allocation in related:
+            if _release_unattached_ip(client, allocation):
+                released.append(allocation["name"])
+            else:
+                unresolved.append(allocation["name"])
 
+        message = "实例已删除"
+        if released:
+            message += f"，已清理原静态 IP：{', '.join(released)}"
+        warning = (
+            f"静态 IP 清理未确认，请在 AWS 控制台检查：{', '.join(unresolved)}"
+            if unresolved else None
+        )
         return {
             "name": name,
             "region": region,
             "released_static_ips": released,
-            "message": f"实例已删除，释放静态 IP: {', '.join(released) if released else '无'}",
+            "message": message,
+            "warning": warning,
         }
     except Exception as exc:  # noqa: BLE001
         _raise_from_aws(exc)
@@ -1071,7 +1282,13 @@ def get_metric_sum_bytes(
             statistics=["Sum"],
         )
         total = 0.0
+        baseline = start if start.tzinfo else start.replace(tzinfo=timezone.utc)
         for dp in resp.get("metricData", []) or []:
+            timestamp = dp.get("timestamp")
+            if isinstance(timestamp, datetime):
+                observed = timestamp if timestamp.tzinfo else timestamp.replace(tzinfo=timezone.utc)
+                if observed < baseline:
+                    continue
             if dp.get("sum") is not None:
                 total += float(dp["sum"])
         return int(total)
