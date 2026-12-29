@@ -89,7 +89,7 @@ const batchActionLabels: Record<string, string> = {
   delete: '批量删除',
   'set-limit': '批量设置限额',
   'set-tags': '批量添加标签',
-  'set-password': '批量补录密码',
+  'set-password': '批量改密码',
 }
 
 type LifecycleAction = 'start' | 'stop' | 'reboot' | 'change-ip' | 'delete'
@@ -586,7 +586,7 @@ export default function InstancesPage() {
                   { key: 'stop', label: '批量关机' },
                   { key: 'reboot', label: '批量重启' },
                   { key: 'change-ip', label: '批量换 IP' },
-                  { key: 'set-password', label: '批量补录密码（导出用）' },
+                  { key: 'set-password', label: '批量改密码' },
                   { type: 'divider' },
                   { key: 'delete', label: '批量删除', danger: true },
                 ],
@@ -924,15 +924,23 @@ export default function InstancesPage() {
           <Form id="instance-settings-form" layout="vertical" disabled={busy} onFinish={({ password }) => {
             void mutate('batch-password', async () => {
               const res = await api.post<BatchActionResponse>('/instances/batch-password', {
-                password: password ?? '',
+                password: (password ?? '').trim(),
                 targets: dialog.rows.map(instanceTarget),
-              })
+              }, { timeout: 300000 })
               setDialog(null)
               showBatchResult(res.data)
               if (res.data.succeeded) void load()
             })
           }}>
-            <Form.Item name="password" label="导出用登录密码" extra="仅供导出。留空清除记录。">
+            <Form.Item
+              name="password"
+              label="新 SSH 密码"
+              rules={[
+                { required: true, message: '请输入新密码' },
+                { min: 6, message: '密码至少 6 位' },
+              ]}
+              extra="通过默认私钥 SSH 远程修改所选运行中 Linux 实例的登录密码，并同步更新导出记录。"
+            >
               <Input.Password autoComplete="new-password" />
             </Form.Item>
           </Form>

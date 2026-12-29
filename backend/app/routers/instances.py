@@ -39,6 +39,7 @@ from app.schemas import (
 )
 from app.security import decrypt_secret, encrypt_secret, verify_password
 from app.services import lightsail as ls
+from app.services.ssh_password import change_instance_ssh_password
 from app.services.aws_identity import account_id_from_instance_arn, get_aws_account_id
 from app.services.instance_operations import lock_for_instance
 from app.services.provisioning import (
@@ -560,7 +561,7 @@ async def batch_tag_instances(
 
 class BatchPasswordRequest(BaseModel):
     targets: list[BatchActionTarget]
-    password: str = ""
+    password: str = Field(min_length=6, max_length=128)
 
 
 @router.post("/batch-password")
@@ -569,26 +570,49 @@ async def batch_save_password(
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict:
-    """批量补录/更新实例在面板数据库中加密保存的密码（用于后续批量导出）。"""
+    """批量通过 Lightsail 默认 SSH 私钥远程修改所选 Linux 实例密码，并同步更新导出记录。"""
     if not body.targets:
         raise HTTPException(status_code=400, detail="请至少选择一台实例")
     pwd = body.password.strip()
-    enc = encrypt_secret(pwd) if pwd else None
+    if len(pwd) < 6 or any(ch in pwd for ch in ("\r", "\n", "\x00")):
+        raise HTTPException(status_code=400, detail="密码至少 6 位且不能包含换行符")
+    enc = encrypt_secret(pwd)
+    pem_cache: dict[tuple[int, str], str] = {}
+    pem_lock = asyncio.Lock()
 
-    async def verify(ak: str, sk: str, _: int, target: BatchActionTarget) -> dict:
-        await asyncio.to_thread(
-            ls.ensure_instance_exists, ak, sk, target.region, target.name, expected_arn=target.instance_arn
+    async def change_one(ak: str, sk: str, cred_id: int, target: BatchActionTarget) -> dict:
+        raw = await asyncio.to_thread(
+            ls.get_instance, ak, sk, target.region, target.name, include_static_ips=False, expected_arn=target.instance_arn
         )
-        return {"message": "已保存密码记录" if enc else "已清除密码记录"}
+        blueprint_id = (raw.get("blueprint_id") or "").lower()
+        if "windows" in blueprint_id or blueprint_id.startswith("win_"):
+            raise ls.LightsailError("不支持修改 Windows 实例密码", code="UnsupportedPlatform")
+        if raw.get("state") != "running":
+            raise ls.LightsailError(f"实例当前状态为 {raw.get('state') or 'unknown'}，需先开机", code="InstanceNotRunning")
+        public_ip = raw.get("public_ip")
+        username = raw.get("username") or "ubuntu"
+        if not public_ip:
+            raise ls.LightsailError("实例没有公网 IP", code="NoPublicIP")
+
+        cache_key = (cred_id, target.region)
+        async with pem_lock:
+            pem_text = pem_cache.get(cache_key)
+            if pem_text is None:
+                pem_text = await asyncio.to_thread(ls.get_default_key_pair_pem, ak, sk, target.region) or ""
+                pem_cache[cache_key] = pem_text
+        if not pem_text:
+            raise ls.LightsailError(f"无法获取区域 {target.region} 的默认 SSH 私钥", code="MissingDefaultKey")
+
+        await asyncio.to_thread(change_instance_ssh_password, public_ip, username, pem_text, pwd)
+        return {"message": f"已修改 {username}@{public_ip} 的 SSH 密码"}
 
     def save(item: BatchActionResultItem) -> None:
         if item.credential_id is not None:
             setting = get_or_create_setting(db, user, item.credential_id, item.region, item.name, item.instance_arn)
             setting.password_enc = enc
 
-    result = await _run_instance_batch("set-password", body.targets, user, db, verify, save)
-    verb = "保存" if enc else "清除"
-    message = f"已为 {result.succeeded} 台实例{verb}密码记录"
+    result = await _run_instance_batch("set-password", body.targets, user, db, change_one, save)
+    message = f"已为 {result.succeeded} 台实例修改 SSH 密码"
     if result.failed:
         message += f"，{result.failed} 台失败"
     return {**result.model_dump(), "updated": result.succeeded, "message": message}
