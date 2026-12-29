@@ -349,12 +349,21 @@ def validate_credentials(access_key_id: str, secret_access_key: str) -> None:
         _raise_from_aws(exc)
 
 
+_REGIONS_CACHE_TTL_SECONDS = 24 * 60 * 60
+_REGIONS_CACHE: dict[tuple[str, bool], tuple[float, list[dict[str, Any]]]] = {}
+
+
 def get_regions(
     access_key_id: str,
     secret_access_key: str,
     only_enabled: bool = True,
     force_refresh: bool = False,
 ) -> list[dict[str, Any]]:
+    cache_key = (access_key_id, only_enabled)
+    if not force_refresh:
+        cached = _REGIONS_CACHE.get(cache_key)
+        if cached and (time.monotonic() - cached[0]) < _REGIONS_CACHE_TTL_SECONDS:
+            return [dict(item) for item in cached[1]]
     try:
         client = make_client(access_key_id, secret_access_key, "us-east-1")
         resp = client.get_regions(includeAvailabilityZones=True)
@@ -385,6 +394,7 @@ def get_regions(
                     ],
                 }
             )
+        _REGIONS_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in regions])
         return regions
     except Exception as exc:  # noqa: BLE001
         _raise_from_aws(exc)
@@ -501,7 +511,7 @@ def list_instances_in_region(
     try:
         client = make_client(access_key_id, secret_access_key, region)
         instances = _paginate_instances(client)
-        static_ips = _paginate_static_ips(client) if include_static_ips else []
+        static_ips = _paginate_static_ips(client) if (include_static_ips and instances) else []
         attached_map: dict[str, dict[str, Any]] = {}
         for sip in static_ips:
             if sip.get("isAttached") and sip.get("attachedTo"):

@@ -6,6 +6,7 @@ import io
 import json
 import logging
 import re
+import time
 import unicodedata
 import zipfile
 from collections.abc import Awaitable, Callable
@@ -158,10 +159,76 @@ def _to_out(
     )
 
 
+_INSTANCE_CACHE_TTL_SECONDS = 180.0
+_INSTANCE_CACHE: dict[
+    tuple[int, int | None],
+    tuple[float, list[tuple[int, str | None, dict]], list[str]],
+] = {}
+
+
+def _invalidate_instance_cache(user_id: int) -> None:
+    for key in [k for k in _INSTANCE_CACHE if k[0] == user_id]:
+        _INSTANCE_CACHE.pop(key, None)
+
+
+def _update_cached_instance(user_id: int, cred_id: int, label: str | None, raw: dict) -> None:
+    arn = raw.get("arn")
+    region = raw.get("region")
+    name = raw.get("name")
+    for key, (ts, items, errors) in list(_INSTANCE_CACHE.items()):
+        if key[0] != user_id:
+            continue
+        if key[1] is not None and key[1] != cred_id:
+            continue
+        replaced = False
+        updated: list[tuple[int, str | None, dict]] = []
+        for item_cred_id, item_label, item_raw in items:
+            same = (arn and item_raw.get("arn") == arn) or (
+                item_cred_id == cred_id
+                and item_raw.get("region") == region
+                and item_raw.get("name") == name
+            )
+            if same:
+                updated.append((cred_id, label, dict(raw)))
+                replaced = True
+            else:
+                updated.append((item_cred_id, item_label, item_raw))
+        if replaced:
+            _INSTANCE_CACHE[key] = (ts, updated, errors)
+
+
+def _patch_cached_instance(user_id: int, instance_arn: str, patch: dict) -> None:
+    for key, (ts, items, errors) in list(_INSTANCE_CACHE.items()):
+        if key[0] != user_id:
+            continue
+        changed = False
+        updated: list[tuple[int, str | None, dict]] = []
+        for item_cred_id, item_label, item_raw in items:
+            if item_raw.get("arn") == instance_arn:
+                merged = dict(item_raw)
+                merged.update(patch)
+                updated.append((item_cred_id, item_label, merged))
+                changed = True
+            else:
+                updated.append((item_cred_id, item_label, item_raw))
+        if changed:
+            _INSTANCE_CACHE[key] = (ts, updated, errors)
+
+
+def _remove_cached_instance(user_id: int, instance_arn: str) -> None:
+    for key, (ts, items, errors) in list(_INSTANCE_CACHE.items()):
+        if key[0] != user_id:
+            continue
+        filtered = [entry for entry in items if entry[2].get("arn") != instance_arn]
+        if len(filtered) != len(items):
+            _INSTANCE_CACHE[key] = (ts, filtered, errors)
+
+
 @router.get("", response_model=list[InstanceOut])
 async def list_instances(
     response: Response,
     credential_id: int | None = Query(None, description="仅扫描指定凭证；空=全部凭证"),
+    refresh: bool = Query(False, description="是否跳过缓存强制扫描 AWS"),
     user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> list[InstanceOut]:
@@ -175,55 +242,64 @@ async def list_instances(
             raise HTTPException(status_code=404, detail="凭证不存在")
     creds.sort(key=lambda cred: (not cred.is_default, cred.id))
 
-    sem = asyncio.Semaphore(5)
-    raw_items: list[tuple[int, str | None, dict]] = []
-    errors: list[str] = []
+    cache_key = (user.id, credential_id)
+    cached = None if refresh else _INSTANCE_CACHE.get(cache_key)
+    if cached and (time.monotonic() - cached[0]) < _INSTANCE_CACHE_TTL_SECONDS:
+        _, raw_items, errors = cached
+        response.headers["X-Instance-Cache"] = "HIT"
+    else:
+        sem = asyncio.Semaphore(16)
+        raw_items = []
+        errors = []
 
-    async def fetch_for_cred(cred) -> tuple[list[tuple[int, str | None, dict]], list[str]]:
-        local_items: list[tuple[int, str | None, dict]] = []
-        local_errors: list[str] = []
-        try:
-            ak, sk, _ = get_user_aws_keys_and_cred(user, cred.id)
-            regions = await asyncio.to_thread(ls.get_regions, ak, sk)
-        except (NoCredentialsError, RuntimeError, ls.LightsailError) as exc:
-            msg = getattr(exc, "message", str(exc))
-            return [], [f"凭证#{cred.id}: {msg}"]
-        except Exception as exc:  # noqa: BLE001
-            return [], [f"凭证#{cred.id}: {exc}"]
+        async def fetch_for_cred(cred) -> tuple[list[tuple[int, str | None, dict]], list[str]]:
+            local_items: list[tuple[int, str | None, dict]] = []
+            local_errors: list[str] = []
+            try:
+                ak, sk, _ = get_user_aws_keys_and_cred(user, cred.id)
+                regions = await asyncio.to_thread(ls.get_regions, ak, sk)
+            except (NoCredentialsError, RuntimeError, ls.LightsailError) as exc:
+                msg = getattr(exc, "message", str(exc))
+                return [], [f"凭证#{cred.id}: {msg}"]
+            except Exception as exc:  # noqa: BLE001
+                return [], [f"凭证#{cred.id}: {exc}"]
 
-        async def fetch_region(region_name: str) -> tuple[str, list[dict] | str]:
-            async with sem:
-                try:
-                    items = await asyncio.to_thread(
-                        ls.list_instances_in_region, ak, sk, region_name
-                    )
-                    return region_name, items
-                except ls.LightsailError as exc:
-                    if ls.is_ignorable_region_scan_error(exc):
-                        return region_name, []
-                    return region_name, exc.message
-                except Exception:  # noqa: BLE001
-                    logger.exception("扫描凭证 #%s 的区域 %s 失败", cred.id, region_name)
-                    return region_name, "区域扫描失败，请稍后刷新"
+            async def fetch_region(region_name: str) -> tuple[str, list[dict] | str]:
+                async with sem:
+                    try:
+                        items = await asyncio.to_thread(
+                            ls.list_instances_in_region, ak, sk, region_name
+                        )
+                        return region_name, items
+                    except ls.LightsailError as exc:
+                        if ls.is_ignorable_region_scan_error(exc):
+                            return region_name, []
+                        return region_name, exc.message
+                    except Exception:  # noqa: BLE001
+                        logger.exception("扫描凭证 #%s 的区域 %s 失败", cred.id, region_name)
+                        return region_name, "区域扫描失败，请稍后刷新"
 
-        results = await asyncio.gather(*[fetch_region(r["name"]) for r in regions])
-        for region_name, payload in results:
-            if isinstance(payload, str):
-                local_errors.append(f"凭证#{cred.id}/{region_name}: {payload}")
-                continue
-            for raw in payload:
-                arn = raw.get("arn")
-                account_id = account_id_from_instance_arn(arn)
-                if cred.aws_account_id and cred.aws_account_id != account_id:
-                    local_errors.append(f"凭证#{cred.id}/{region_name}: 无法确认实例所属账户")
+            results = await asyncio.gather(*[fetch_region(r["name"]) for r in regions])
+            for region_name, payload in results:
+                if isinstance(payload, str):
+                    local_errors.append(f"凭证#{cred.id}/{region_name}: {payload}")
                     continue
-                local_items.append((cred.id, cred.account_label, raw))
-        return local_items, local_errors
+                for raw in payload:
+                    arn = raw.get("arn")
+                    account_id = account_id_from_instance_arn(arn)
+                    if cred.aws_account_id and cred.aws_account_id != account_id:
+                        local_errors.append(f"凭证#{cred.id}/{region_name}: 无法确认实例所属账户")
+                        continue
+                    local_items.append((cred.id, cred.account_label, raw))
+            return local_items, local_errors
 
-    gathered = await asyncio.gather(*[fetch_for_cred(c) for c in creds])
-    for items, errs in gathered:
-        raw_items.extend(items)
-        errors.extend(errs)
+        gathered = await asyncio.gather(*[fetch_for_cred(c) for c in creds])
+        for items, errs in gathered:
+            raw_items.extend(items)
+            errors.extend(errs)
+        if raw_items or not errors:
+            _INSTANCE_CACHE[cache_key] = (time.monotonic(), raw_items, errors)
+        response.headers["X-Instance-Cache"] = "MISS"
 
     # SQLAlchemy Session 非并发安全：统一在主协程组装输出
     instances = []
@@ -349,6 +425,8 @@ async def _run_instance_batch(
             lock.release()
 
     succeeded = sum(item.status == "success" for item in items)
+    if succeeded > 0:
+        _invalidate_instance_cache(user.id)
     return BatchActionResponse(
         action=action,
         total=len(items),
@@ -750,6 +828,7 @@ async def create_instance(
         message = result.get("message") or "已提交"
         _log(db, user.id, "create_instance", body.region, body.instance_name, "success", message)
         db.commit()
+        _invalidate_instance_cache(user.id)
         return CreateInstanceResponse(
             name=body.instance_name,
             region=body.region,
@@ -963,6 +1042,8 @@ async def batch_create_instances(
         await _run_batch_job(db.get_bind(), job.id, keys, body.password)
     db.refresh(job)
     status = job_response(job)
+    if status.succeeded > 0:
+        _invalidate_instance_cache(user.id)
     return BatchCreateInstanceResponse(total=status.total, succeeded=status.succeeded, failed=status.failed, items=status.items)
 
 
@@ -982,6 +1063,7 @@ async def get_instance(
         raw = await asyncio.to_thread(ls.get_instance, ak, sk, region, name, expected_arn=instance_arn)
     except ls.LightsailError as exc:
         raise _operation_error(exc) from exc
+    _update_cached_instance(user.id, cred.id, cred.account_label, raw)
     return _to_out(db, user, raw, cred.id, cred.account_label)
 
 
@@ -1042,6 +1124,9 @@ async def _simple_op(
         msg = f"{labels.get(action, action)}请求已提交，状态稍后刷新"
         _log(db, user.id, action, region, name, "success", msg)
         db.commit()
+        transient = {"start": "pending", "stop": "stopping", "reboot": "rebooting"}.get(action)
+        if transient:
+            _patch_cached_instance(user.id, instance_arn, {"state": transient})
         return OperationResult(message=msg, region=region, name=name)
     except ls.LightsailError as exc:
         _log(db, user.id, action, region, name, _operation_status(exc), exc.message)
@@ -1077,6 +1162,12 @@ async def change_ip(
             f"{result.get('old_ip')} -> {result.get('new_ip')} (cred=#{cred.id})",
         )
         db.commit()
+        if result.get("new_ip"):
+            _patch_cached_instance(
+                user.id,
+                instance_arn,
+                {"public_ip": result["new_ip"], "is_static_ip": True},
+            )
         return ChangeIpResponse(**result)
     except ls.LightsailError as exc:
         _log(db, user.id, "change_ip", region, name, _operation_status(exc), exc.message)
@@ -1112,6 +1203,7 @@ async def delete_instance(
             "，".join(filter(None, (message, warning))),
         )
         db.commit()
+        _remove_cached_instance(user.id, instance_arn)
         return OperationResult(message=message, region=region, name=name, warning=warning)
     except ls.LightsailError as exc:
         _log(db, user.id, "delete_instance", region, name, _operation_status(exc), exc.message)

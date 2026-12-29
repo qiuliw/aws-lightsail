@@ -309,7 +309,7 @@ export default function InstancesPage() {
     }
   }
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (forceRefresh = false) => {
     if (!mounted.current) return
     clearTimeout(refreshTimer.current)
     activeRequest.current?.abort()
@@ -318,7 +318,9 @@ export default function InstancesPage() {
     setLoading(true)
     setLoadError(undefined)
     try {
-      const params = filterCred === 'all' ? {} : { credential_id: filterCred }
+      const params: Record<string, string | number | boolean> = {}
+      if (filterCred !== 'all') params.credential_id = filterCred
+      if (forceRefresh) params.refresh = true
       const res = await api.get<Instance[]>('/instances', { params, signal: request.signal })
       if (request.signal.aborted) return
       setData(res.data)
@@ -360,7 +362,22 @@ export default function InstancesPage() {
   const scheduleRefresh = () => {
     if (!mounted.current) return
     clearTimeout(refreshTimer.current)
-    refreshTimer.current = setTimeout(() => void load(), 1500)
+    refreshTimer.current = setTimeout(() => void load(true), 1500)
+  }
+
+  const refreshSingleInstance = (inst: Instance) => {
+    if (!mounted.current || !inst.arn) return
+    const key = instanceRowKey(inst)
+    const params = { credential_id: inst.credential_id ?? undefined, instance_arn: inst.arn }
+    clearTimeout(refreshTimer.current)
+    refreshTimer.current = setTimeout(() => {
+      void api.get<Instance>(`/instances/${inst.region}/${inst.name}`, { params }).then((res) => {
+        if (!mounted.current) return
+        setData((current) => current.map((row) => (instanceRowKey(row) === key ? res.data : row)))
+      }).catch(() => {
+        // 保持当前列表，用户可手动点击刷新
+      })
+    }, 1500)
   }
 
   const runAction = (inst: Instance, action: LifecycleAction) => {
@@ -377,6 +394,7 @@ export default function InstancesPage() {
         const removedKey = instanceRowKey(inst)
         setData((current) => current.filter((row) => instanceRowKey(row) !== removedKey))
         setSelectedKeys((keys) => keys.filter((key) => key !== removedKey))
+        return
       } else if (action === 'change-ip') {
         const res = await api.post(`${url}/change-ip`, null, { params, timeout: 180000 })
         notice.success(
@@ -389,7 +407,7 @@ export default function InstancesPage() {
         const res = await api.post(`${url}/${action}`, null, { params })
         notice.success(res.data.message || '操作已提交')
       }
-      scheduleRefresh()
+      refreshSingleInstance(inst)
     }, true)
   }
 
@@ -478,7 +496,7 @@ export default function InstancesPage() {
       {confirmHolder}
       <PageHeading title="实例" actions={(
         <>
-          <Button icon={<ReloadOutlined />} onClick={() => void load()} loading={loading} disabled={busy}>
+          <Button icon={<ReloadOutlined />} onClick={() => void load(true)} loading={loading} disabled={busy}>
             刷新
           </Button>
           <Button type="primary" onClick={() => navigate('/create')}>
