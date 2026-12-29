@@ -101,6 +101,21 @@ function blueprintLabel(b: Blueprint): string {
   return `${b.name}${version}（${b.blueprint_id}）`
 }
 
+function generateRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID()
+  }
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const bytes = new Uint8Array(16)
+    crypto.getRandomValues(bytes)
+    bytes[6] = (bytes[6] & 0x0f) | 0x40
+    bytes[8] = (bytes[8] & 0x3f) | 0x80
+    const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+  }
+  return `${Date.now().toString(16)}-${Math.random().toString(16).slice(2)}-${Math.random().toString(16).slice(2)}`
+}
+
 export default function CreateInstancePage() {
   const { user } = useAuth()
   const [form] = Form.useForm()
@@ -192,7 +207,7 @@ export default function CreateInstancePage() {
 
   const retryJob = async (job: BatchCreateResult, password?: string) => {
     setRetrying(true)
-    const key = retryKeys.current.get(job.job_id) ?? crypto.randomUUID()
+    const key = retryKeys.current.get(job.job_id) ?? generateRequestId()
     retryKeys.current.set(job.job_id, key)
     try {
       const res = await api.post<BatchCreateResult>(`/instances/batch-jobs/${job.job_id}/retry`, { password }, {
@@ -384,7 +399,7 @@ export default function CreateInstancePage() {
                 if (!payload.password) delete payload.password
                 const totalCount = Number(count) || 1
                 if (totalCount > 1) {
-                  batchKey.current ??= crypto.randomUUID()
+                  batchKey.current ??= generateRequestId()
                   const res = await api.post<BatchCreateResult>(
                     '/instances/batch-jobs',
                     { ...payload, count: totalCount, start_index: Number(start_index) || 1 },
