@@ -181,6 +181,7 @@ def build_traffic_summary(
 
     instances = []
     region_totals: dict[str, dict] = {}
+    latest_synced_at = None
 
     for r in rows:
         setting = setting_map.get(r.instance_arn)
@@ -189,6 +190,11 @@ def build_traffic_summary(
         total_bytes = (r.network_in_bytes or 0) + (r.network_out_bytes or 0)
         total_gb = bytes_to_gb(total_bytes)
         over = is_over_limit(total_bytes, limit)
+        synced_at = r.last_synced_at
+        if synced_at is not None and synced_at.tzinfo is None:
+            synced_at = synced_at.replace(tzinfo=timezone.utc)
+        if synced_at is not None and (latest_synced_at is None or synced_at > latest_synced_at):
+            latest_synced_at = synced_at
         instances.append(
             {
                 "region": r.region,
@@ -203,6 +209,7 @@ def build_traffic_summary(
                 "over_limit": over,
                 "auto_stop_on_limit": auto_stop,
                 "year_month": ym,
+                "last_synced_at": synced_at,
             }
         )
         bucket = region_totals.setdefault(
@@ -219,6 +226,7 @@ def build_traffic_summary(
     instances.sort(key=lambda x: (x["region"], x["name"], x.get("credential_id") or 0))
     return {
         "year_month": ym,
+        "last_synced_at": latest_synced_at,
         "instances": instances,
         "by_region": by_region,
         "note": "流量基于 Lightsail NetworkIn/NetworkOut 指标估算，与账单可能存在差异",

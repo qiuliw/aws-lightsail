@@ -10,6 +10,14 @@ interface TrafficSyncResult {
   errors: string[]
 }
 
+function formatSyncTime(value?: string | null): string {
+  if (!value) return '—'
+  const date = new Date(value)
+  if (Number.isNaN(date.getTime())) return '—'
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
 export default function TrafficPage() {
   const { user } = useAuth()
   const [data, setData] = useState<TrafficSummary | null>(null)
@@ -75,6 +83,7 @@ export default function TrafficPage() {
         description={
           <Typography.Text type="secondary">
             {data?.year_month ? `${data.year_month}（UTC）。` : ''}
+            {data?.last_synced_at ? `最近采集：${formatSyncTime(data.last_synced_at)}。` : ''}
             流量为估算值。同步时可能触发已启用的超限关机。
           </Typography.Text>
         }
@@ -195,7 +204,7 @@ export default function TrafficPage() {
           dataSource={data?.instances || []}
           locale={{ emptyText: '暂无流量记录' }}
           pagination={{ hideOnSinglePage: true }}
-          scroll={{ x: 940 }}
+          scroll={{ x: 1100 }}
           columns={[
             { title: '实例', dataIndex: 'name' },
             {
@@ -228,6 +237,12 @@ export default function TrafficPage() {
               dataIndex: 'auto_stop_on_limit',
               width: 90,
               render: (enabled: boolean) => enabled ? '开启' : '关闭',
+            },
+            {
+              title: '采集时间',
+              dataIndex: 'last_synced_at',
+              width: 165,
+              render: (value: string | null | undefined) => formatSyncTime(value),
             },
           ]}
         />

@@ -261,6 +261,7 @@ class TrafficInstanceRow(BaseModel):
     over_limit: bool = False
     auto_stop_on_limit: bool = False
     year_month: str
+    last_synced_at: datetime | None = None
 
 
 class TrafficRegionRow(BaseModel):
@@ -271,6 +272,7 @@ class TrafficRegionRow(BaseModel):
 
 class TrafficSummary(BaseModel):
     year_month: str
+    last_synced_at: datetime | None = None
     instances: list[TrafficInstanceRow]
     by_region: list[TrafficRegionRow]
     note: str = "流量基于 Lightsail NetworkIn/NetworkOut 指标估算，与账单可能存在差异"

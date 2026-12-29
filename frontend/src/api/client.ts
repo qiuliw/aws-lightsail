@@ -120,6 +120,7 @@ export interface Instance {
 
 export interface TrafficSummary {
   year_month: string
+  last_synced_at?: string | null
   instances: {
     region: string
     name: string
@@ -133,6 +134,7 @@ export interface TrafficSummary {
     over_limit: boolean
     auto_stop_on_limit?: boolean
     year_month: string
+    last_synced_at?: string | null
   }[]
   by_region: {
     region: string
